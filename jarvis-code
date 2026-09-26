@@ -1,0 +1,5 @@
+#!/bin/bash
+# Run jarvis-code from any directory — no venv activation needed.
+# LM Studio must be running on localhost:1234.
+cd /Users/albertogallini/pythonprj/lmjarvis
+exec venv/bin/python -m cli.jarvis_code "$@"

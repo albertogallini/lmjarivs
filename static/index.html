@@ -1,0 +1,754 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Jarvis</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<style>
+  :root {
+    --bg: #060a14;
+    --surface: #0d1525;
+    --surface2: #111d33;
+    --accent: #00d4ff;
+    --accent2: #7c3aed;
+    --green: #10b981;
+    --red: #ef4444;
+    --amber: #f59e0b;
+    --text: #e2e8f0;
+    --text-dim: #4a6080;
+    --border: #1a3050;
+    --user-bg: #0f2040;
+    --ai-bg: #0a1828;
+    --panel-w: 320px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* ── Header ── */
+  header {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-shrink: 0;
+    z-index: 10;
+  }
+  .logo {
+    font-size: 22px; font-weight: 700; letter-spacing: 4px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .status-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--text-dim); transition: background 0.3s; flex-shrink: 0;
+  }
+  .status-dot.online  { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .status-dot.thinking{ background: var(--amber); box-shadow: 0 0 8px var(--amber); animation: pulse 1s infinite; }
+  #status-text { font-size: 13px; color: var(--text-dim); }
+  .header-right { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+  #tool-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+  .badge {
+    font-size: 10px; padding: 2px 8px;
+    border: 1px solid var(--accent); border-radius: 20px;
+    color: var(--accent); opacity: 0.6;
+  }
+  .badge.active { opacity: 1; box-shadow: 0 0 6px var(--accent)44; }
+
+  /* panel toggle button in header */
+  #panel-toggle {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.2s;
+    white-space: nowrap;
+  }
+  #panel-toggle:hover { border-color: var(--accent); color: var(--accent); }
+  #panel-toggle.panel-open { border-color: var(--accent); color: var(--accent); }
+
+  /* ── Main content row ── */
+  #content {
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+  }
+
+  /* ── Chat area ── */
+  #chat {
+    flex: 1;
+    overflow-y: auto;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    scroll-behavior: smooth;
+    min-width: 0;
+  }
+  #chat::-webkit-scrollbar { width: 4px; }
+  #chat::-webkit-scrollbar-track { background: transparent; }
+  #chat::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+
+  .msg { display: flex; gap: 12px; max-width: 800px; animation: fadeIn 0.2s ease; }
+  .msg.user      { align-self: flex-end;  flex-direction: row-reverse; }
+  .msg.assistant { align-self: flex-start; }
+
+  .avatar {
+    width: 36px; height: 36px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: 700; flex-shrink: 0;
+  }
+  .msg.user .avatar { background: var(--accent2); color: white; }
+  .msg.assistant .avatar {
+    background: var(--surface2); border: 1px solid var(--accent);
+    color: var(--accent); box-shadow: 0 0 12px var(--accent)33;
+  }
+
+  .bubble {
+    padding: 12px 16px; border-radius: 16px;
+    line-height: 1.6; font-size: 14px;
+    max-width: 680px; white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.user .bubble {
+    background: var(--user-bg); border: 1px solid var(--accent2)44;
+    border-top-right-radius: 4px;
+  }
+  .msg.assistant .bubble {
+    background: var(--ai-bg); border: 1px solid var(--border);
+    border-top-left-radius: 4px;
+  }
+  .bubble a {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    word-break: break-all;
+  }
+  .bubble a:hover { opacity: 0.8; }
+
+  /* thinking indicator in main chat */
+  .thinking-indicator {
+    align-self: flex-start; display: flex; align-items: center;
+    gap: 8px; color: var(--text-dim); font-size: 13px; padding: 8px 16px;
+  }
+  .dots span {
+    display: inline-block; width: 6px; height: 6px;
+    background: var(--accent); border-radius: 50%;
+    animation: bounce 1.2s infinite; margin: 0 2px;
+  }
+  .dots span:nth-child(2) { animation-delay: 0.2s; }
+  .dots span:nth-child(3) { animation-delay: 0.4s; }
+
+  /* ── Tools panel ── */
+  #tools-panel {
+    width: var(--panel-w);
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    flex-shrink: 0;
+    transition: width 0.25s ease, opacity 0.25s ease;
+  }
+  #tools-panel.collapsed {
+    width: 0;
+    opacity: 0;
+    pointer-events: none;
+    border-left: none;
+  }
+
+  .panel-header {
+    padding: 12px 16px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 1px;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  #tool-count {
+    background: var(--accent)22;
+    color: var(--accent);
+    border-radius: 10px;
+    padding: 1px 7px;
+    font-size: 10px;
+  }
+
+  #tools-log {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  #tools-log::-webkit-scrollbar { width: 3px; }
+  #tools-log::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+  /* Turn group in panel */
+  .turn-group { margin-bottom: 8px; }
+  .turn-header {
+    font-size: 10px;
+    color: var(--text-dim);
+    padding: 4px 8px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: 4px;
+    user-select: none;
+    transition: background 0.15s;
+  }
+  .turn-header:hover { background: var(--surface2); }
+  .turn-arrow { font-size: 9px; transition: transform 0.2s; flex-shrink: 0; }
+  .turn-header.collapsed .turn-arrow { transform: rotate(-90deg); }
+  .turn-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .turn-badge {
+    background: var(--surface2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 0 5px; font-size: 9px; color: var(--text-dim);
+    flex-shrink: 0;
+  }
+  .turn-events { display: flex; flex-direction: column; gap: 3px; padding: 4px 0 0 12px; }
+  .turn-events.hidden { display: none; }
+
+  /* Individual tool event in panel */
+  .tool-event {
+    font-size: 11px; color: var(--text-dim);
+    padding: 5px 10px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-left: 2px solid var(--accent);
+    border-radius: 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    animation: fadeIn 0.15s ease;
+  }
+  .tool-event.result { border-left-color: var(--green); }
+  .tool-event:hover {
+    white-space: normal;
+    word-break: break-all;
+    cursor: default;
+  }
+
+  /* ── Footer / input ── */
+  footer {
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    padding: 16px 24px;
+    flex-shrink: 0;
+  }
+  .input-row {
+    display: flex; gap: 10px; align-items: flex-end;
+    max-width: 900px; margin: 0 auto;
+  }
+  #input {
+    flex: 1; background: var(--surface2);
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 16px; color: var(--text); font-size: 14px;
+    resize: none; outline: none; line-height: 1.5;
+    max-height: 160px; transition: border-color 0.2s; font-family: inherit;
+  }
+  #input:focus { border-color: var(--accent); }
+  #input::placeholder { color: var(--text-dim); }
+
+  .btn {
+    width: 44px; height: 44px; border-radius: 12px; border: none;
+    cursor: pointer; display: flex; align-items: center; justify-content: center;
+    font-size: 18px; transition: all 0.2s; flex-shrink: 0;
+  }
+  #send-btn { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: white; }
+  #send-btn:hover { opacity: 0.85; transform: scale(1.05); }
+  #send-btn:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+  #mic-btn { background: var(--surface2); border: 1px solid var(--border); color: var(--text-dim); }
+  #mic-btn:hover { border-color: var(--accent); color: var(--accent); }
+  #mic-btn.recording { background: var(--red)22; border-color: var(--red); color: var(--red); animation: pulse 1s infinite; }
+  #tts-btn { background: var(--surface2); border: 1px solid var(--border); color: var(--text-dim); font-size: 16px; }
+  #tts-btn.active { border-color: var(--green); color: var(--green); }
+  #reset-btn { background: var(--surface2); border: 1px solid var(--border); color: var(--text-dim); font-size: 14px; }
+  #reset-btn:hover { border-color: var(--red); color: var(--red); }
+
+  #stats-bar {
+    font-size: 11px; color: var(--text-dim); text-align: center;
+    margin-top: 8px; min-height: 16px; transition: color 0.3s;
+    display: flex; align-items: center; justify-content: center; gap: 14px;
+  }
+  #stats-bar.running { color: var(--amber); }
+  #stats-bar .stat { display: inline-flex; align-items: center; gap: 4px; }
+
+  @keyframes pulse  { 0%,100%{opacity:1} 50%{opacity:0.5} }
+  @keyframes bounce { 0%,80%,100%{transform:translateY(0)} 40%{transform:translateY(-6px)} }
+  @keyframes fadeIn { from{opacity:0;transform:translateY(4px)} to{opacity:1;transform:translateY(0)} }
+
+  .bubble strong { color: var(--accent); font-weight: 600; }
+  .bubble em { color: #a78bfa; }
+  .bubble code {
+    background: var(--surface2); border: 1px solid var(--border);
+    border-radius: 4px; padding: 2px 6px;
+    font-family: 'SF Mono', monospace; font-size: 12px; color: var(--green);
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">JARVIS</div>
+  <div class="status-dot" id="status-dot"></div>
+  <span id="status-text">connecting…</span>
+  <div class="header-right">
+    <div id="tool-badges"></div>
+    <button id="panel-toggle">🔧 Activity</button>
+  </div>
+</header>
+
+<div id="content">
+  <div id="chat"></div>
+
+  <div id="tools-panel" class="collapsed">
+    <div class="panel-header">
+      <span>Tool Activity</span>
+      <span id="tool-count">0</span>
+    </div>
+    <div id="tools-log"></div>
+  </div>
+</div>
+
+<footer>
+  <div class="input-row">
+    <textarea id="input" rows="1" placeholder="Ask Jarvis anything… read my emails, search Drive, write a doc…"></textarea>
+    <button class="btn" id="mic-btn" title="Voice input">🎤</button>
+    <button class="btn" id="tts-btn" title="Toggle voice output">🔇</button>
+    <button class="btn" id="reset-btn" title="New conversation">🗑</button>
+    <button class="btn" id="send-btn" title="Send (Enter)">➤</button>
+  </div>
+  <div id="stats-bar">Enter to send · Shift+Enter for newline · 🎤 to speak · 🔧 to see tool calls</div>
+</footer>
+
+<script>
+const chat        = document.getElementById('chat');
+const input       = document.getElementById('input');
+const sendBtn     = document.getElementById('send-btn');
+const micBtn      = document.getElementById('mic-btn');
+const ttsBtn      = document.getElementById('tts-btn');
+const resetBtn    = document.getElementById('reset-btn');
+const statusDot   = document.getElementById('status-dot');
+const statusTxt   = document.getElementById('status-text');
+const toolBadges  = document.getElementById('tool-badges');
+const toolsPanel  = document.getElementById('tools-panel');
+const toolsLog    = document.getElementById('tools-log');
+const toolCount   = document.getElementById('tool-count');
+const panelToggle = document.getElementById('panel-toggle');
+
+let ws, ttsEnabled = false, recognition = null, thinkingEl = null;
+let totalToolEvents = 0;
+let currentTurnGroup = null;   // current <div class="turn-group"> in panel
+let currentTurnEvents = null;  // current <div class="turn-events"> in panel
+let currentTurnCount = 0;      // tool events in this turn
+let currentUserText = '';
+
+const statsBar   = document.getElementById('stats-bar');
+const HINT_TEXT  = 'Enter to send · Shift+Enter for newline · 🎤 to speak · 🔧 to see tool calls';
+let _queryStart  = null, _queryTimer = null, _queryTools = 0;
+
+function _startStats() {
+  _queryStart = Date.now();
+  _queryTools = 0;
+  statsBar.classList.add('running');
+  clearInterval(_queryTimer);
+  _queryTimer = setInterval(_updateStats, 1000);
+  _updateStats();
+}
+function _updateStats() {
+  if (!_queryStart) return;
+  const s = Math.floor((Date.now() - _queryStart) / 1000);
+  const m = Math.floor(s / 60), sec = s % 60;
+  const elapsed = m > 0 ? `${m}m ${sec}s` : `${s}s`;
+  statsBar.innerHTML =
+    `<span class="stat">⏱ ${elapsed}</span>` +
+    `<span class="stat">🔧 ${_queryTools} tool${_queryTools !== 1 ? 's' : ''} called</span>`;
+}
+function _stopStats() {
+  clearInterval(_queryTimer); _queryTimer = null;
+  const s = _queryStart ? Math.floor((Date.now() - _queryStart) / 1000) : 0;
+  const m = Math.floor(s / 60), sec = s % 60;
+  const elapsed = m > 0 ? `${m}m ${sec}s` : `${s}s`;
+  _queryStart = null;
+  statsBar.classList.remove('running');
+  statsBar.innerHTML =
+    `<span class="stat" style="color:var(--green)">✓ Done in ${elapsed}</span>` +
+    `<span class="stat">${_queryTools} tools called</span>`;
+  setTimeout(() => { statsBar.classList.remove('running'); statsBar.textContent = HINT_TEXT; }, 5000);
+}
+
+// ── Panel toggle ──────────────────────────────────────────
+panelToggle.addEventListener('click', () => {
+  const open = !toolsPanel.classList.contains('collapsed');
+  toolsPanel.classList.toggle('collapsed', open);
+  panelToggle.classList.toggle('panel-open', !open);
+  panelToggle.textContent = open ? '🔧 Activity' : '✕ Activity';
+});
+
+// ── WebSocket ──────────────────────────────────────────────
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen  = () => setStatus('online', 'Jarvis online');
+  ws.onmessage = ({ data }) => { const m = JSON.parse(data); handleEvent(m.type, m.data); };
+  ws.onclose = () => {
+    // If a turn was in flight when the socket dropped (e.g. the backend
+    // restarted), it will never send its 'done'/'error' event — clear the
+    // stuck "thinking" state instead of leaving the UI wedged forever.
+    if (thinkingEl) {
+      removeThinking();
+      addMessage('assistant', '⚠ **Connection lost** — the previous request was interrupted. Please try again.');
+      finalizeTurnGroup();
+      _stopStats();
+    }
+    setInput(true);
+    setStatus('', 'reconnecting…');
+    setTimeout(connect, 2000);
+  };
+  ws.onerror = () => ws.close();
+}
+function send(obj) { ws && ws.readyState === 1 && ws.send(JSON.stringify(obj)); }
+
+// ── Event handler ──────────────────────────────────────────
+function handleEvent(type, data) {
+  if (type === 'ready') {
+    const tools = data.tools || [];
+    toolBadges.innerHTML = '';
+    const groups = [...new Set(tools.map(t => t.split('__')[0]))];
+    groups.forEach(g => {
+      const b = document.createElement('div');
+      b.className = 'badge active'; b.textContent = g;
+      toolBadges.appendChild(b);
+    });
+    setStatus('online', `Jarvis ready · ${tools.length} tools`);
+  }
+  else if (type === 'thinking') {
+    removeThinking();
+    thinkingEl = addThinking();
+    setStatus('thinking', 'Thinking…');
+    setInput(false);
+    startTurnGroup();
+    _startStats();
+  }
+  else if (type === 'tool_call') {
+    const name = data.tool.replace('__', ' › ');
+    addPanelEvent(`🔧 ${name}`, false);
+    _queryTools++;
+    _updateStats();
+  }
+  else if (type === 'tool_result') {
+    const name = data.tool.replace('__', ' › ');
+    const preview = (data.result || '').slice(0, 100).replace(/\n/g, ' ');
+    addPanelEvent(`✓ ${name}: ${preview}`, true);
+  }
+  else if (type === 'image') {
+    addInlineImage(data.data, data.mime || 'image/png');
+  }
+  else if (type === 'done') {
+    removeThinking();
+    addMessage('assistant', data.content);
+    setStatus('online', 'Jarvis ready');
+    setInput(true);
+    if (ttsEnabled) speak(data.content);
+    finalizeTurnGroup();
+    _stopStats();
+  }
+  else if (type === 'error') {
+    removeThinking();
+    const errMsg = (data.message || '').trim() || 'Unexpected error (check server logs)';
+    addMessage('assistant', `⚠ **Error:** ${errMsg}\n\n*You can try rephrasing your request or check that LM Studio is running.*`);
+    setStatus('online', 'Jarvis ready');
+    setInput(true);
+    finalizeTurnGroup();
+    _stopStats();
+  }
+  else if (type === 'reset') {
+    chat.innerHTML = '';
+    toolsLog.innerHTML = '';
+    totalToolEvents = 0;
+    currentTurnGroup = null;
+    currentTurnEvents = null;
+    toolCount.textContent = '0';
+    addMessage('assistant', 'New conversation started. How can I help you?');
+  }
+}
+
+// ── Turn groups in panel ───────────────────────────────────
+function startTurnGroup() {
+  currentTurnCount = 0;
+
+  const group = document.createElement('div');
+  group.className = 'turn-group';
+
+  const header = document.createElement('div');
+  header.className = 'turn-header';
+  header.innerHTML = `
+    <span class="turn-arrow">▼</span>
+    <span class="turn-label">${escHtml(currentUserText || 'Turn')}</span>
+    <span class="turn-badge">0</span>
+  `;
+
+  const events = document.createElement('div');
+  events.className = 'turn-events';
+
+  header.addEventListener('click', () => {
+    const collapsed = header.classList.toggle('collapsed');
+    events.classList.toggle('hidden', collapsed);
+  });
+
+  group.appendChild(header);
+  group.appendChild(events);
+  toolsLog.appendChild(group);
+  toolsLog.scrollTop = toolsLog.scrollHeight;
+
+  currentTurnGroup  = group;
+  currentTurnEvents = events;
+}
+
+function finalizeTurnGroup() {
+  if (!currentTurnGroup) return;
+  const badge = currentTurnGroup.querySelector('.turn-badge');
+  if (badge) badge.textContent = currentTurnCount;
+  // auto-collapse completed turns with many events to keep panel tidy
+  if (currentTurnCount > 3) {
+    const header = currentTurnGroup.querySelector('.turn-header');
+    const events = currentTurnGroup.querySelector('.turn-events');
+    if (header && events) {
+      header.classList.add('collapsed');
+      events.classList.add('hidden');
+    }
+  }
+}
+
+function addPanelEvent(text, isResult) {
+  if (!currentTurnEvents) startTurnGroup();
+
+  const div = document.createElement('div');
+  div.className = 'tool-event' + (isResult ? ' result' : '');
+  div.title = text;
+  div.textContent = text;
+  currentTurnEvents.appendChild(div);
+
+  currentTurnCount++;
+  totalToolEvents++;
+  toolCount.textContent = totalToolEvents;
+
+  // update badge live
+  const badge = currentTurnGroup && currentTurnGroup.querySelector('.turn-badge');
+  if (badge) badge.textContent = currentTurnCount;
+
+  toolsLog.scrollTop = toolsLog.scrollHeight;
+}
+
+// ── Main chat helpers ──────────────────────────────────────
+function addMessage(role, text) {
+  const div = document.createElement('div');
+  div.className = `msg ${role}`;
+
+  const av = document.createElement('div');
+  av.className = 'avatar';
+  av.textContent = role === 'user' ? 'AG' : 'J';
+
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.innerHTML = formatText(text);
+
+  div.appendChild(av);
+  div.appendChild(bubble);
+  chat.appendChild(div);
+  scrollBottom();
+  return div;
+}
+
+function addThinking() {
+  const div = document.createElement('div');
+  div.className = 'thinking-indicator';
+  div.innerHTML = `<div class="dots"><span></span><span></span><span></span></div><span>Jarvis is thinking…</span>`;
+  chat.appendChild(div);
+  scrollBottom();
+  return div;
+}
+function removeThinking() {
+  if (thinkingEl) { thinkingEl.remove(); thinkingEl = null; }
+}
+
+function addInlineImage(base64, mime) {
+  const wrap = document.createElement('div');
+  wrap.className = 'msg assistant';
+  wrap.style.animation = 'fadeIn 0.3s ease';
+
+  const av = document.createElement('div');
+  av.className = 'avatar';
+  av.textContent = 'J';
+
+  const img = document.createElement('img');
+  img.src = `data:${mime};base64,${base64}`;
+  img.style.cssText = [
+    'max-width:640px', 'max-height:480px', 'border-radius:10px',
+    'border:1px solid var(--border)', 'display:block',
+    'background:var(--surface2)', 'cursor:pointer',
+  ].join(';');
+  // click → open full-size in new tab
+  img.addEventListener('click', () => {
+    const w = window.open();
+    w.document.write(`<img src="${img.src}" style="max-width:100%">`);
+  });
+
+  wrap.appendChild(av);
+  wrap.appendChild(img);
+  chat.appendChild(wrap);
+  scrollBottom();
+}
+
+function setStatus(cls, text) {
+  statusDot.className = 'status-dot' + (cls ? ` ${cls}` : '');
+  statusTxt.textContent = text;
+}
+function setInput(enabled) {
+  input.disabled = !enabled; sendBtn.disabled = !enabled;
+  if (enabled) input.focus();
+}
+function scrollBottom() {
+  requestAnimationFrame(() => { chat.scrollTop = chat.scrollHeight; });
+}
+function escHtml(t) {
+  return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function formatText(text) {
+  // Handle Markdown links [text](url) before HTML-escaping so the URL survives
+  // Also auto-linkify bare https:// URLs. Both steps run on raw text first,
+  // using a placeholder scheme so escHtml doesn't mangle the href values.
+  const links = [];
+  const placeholder = (url, label) => {
+    const i = links.length;
+    links.push({ url, label });
+    return `\x00LINK${i}\x00`;
+  };
+
+  // 1. Markdown links: [label](url)
+  let processed = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g,
+    (_, label, url) => placeholder(url, label));
+
+  // 2. Bare URLs not already inside a placeholder
+  processed = processed.replace(/(https?:\/\/[^\s\])"'<>]+)/g,
+    (url) => placeholder(url, url));
+
+  // Now HTML-escape the remaining text (placeholders contain no HTML-special chars)
+  let html = escHtml(processed)
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    .replace(/`(.+?)`/g, '<code>$1</code>')
+    .replace(/\n/g, '<br>');
+
+  // Restore links as real <a> elements
+  html = html.replace(/\x00LINK(\d+)\x00/g, (_, i) => {
+    const { url, label } = links[parseInt(i)];
+    const safeUrl = url.replace(/"/g, '%22');
+    const safeLabel = escHtml(label);
+    return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`;
+  });
+
+  return html;
+}
+
+// ── Send message ───────────────────────────────────────────
+function sendMessage() {
+  const text = input.value.trim();
+  if (!text) return;
+  currentUserText = text.slice(0, 50) + (text.length > 50 ? '…' : '');
+  addMessage('user', text);
+  send({ type: 'message', content: text });
+  input.value = '';
+  input.style.height = 'auto';
+}
+
+sendBtn.addEventListener('click', sendMessage);
+input.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+});
+input.addEventListener('input', () => {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 160) + 'px';
+});
+resetBtn.addEventListener('click', () => send({ type: 'reset' }));
+
+// ── TTS ────────────────────────────────────────────────────
+ttsBtn.textContent = '🔇';
+ttsBtn.addEventListener('click', () => {
+  ttsEnabled = !ttsEnabled;
+  ttsBtn.textContent = ttsEnabled ? '🔊' : '🔇';
+  ttsBtn.className = 'btn' + (ttsEnabled ? ' active' : '');
+});
+
+function speak(text) {
+  if (!ttsEnabled || !window.speechSynthesis) return;
+  window.speechSynthesis.cancel();
+  const clean = text.replace(/[*_`#]/g, '').slice(0, 1000);
+  const utt = new SpeechSynthesisUtterance(clean);
+  utt.lang = 'en-US'; utt.rate = 1.05; utt.pitch = 0.9;
+  const voices = speechSynthesis.getVoices();
+  const pref = voices.find(v => v.name.includes('Daniel') || v.name.includes('Alex') || v.name.includes('Google UK'));
+  if (pref) utt.voice = pref;
+  window.speechSynthesis.speak(utt);
+}
+
+// ── STT ────────────────────────────────────────────────────
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (SpeechRecognition) {
+  recognition = new SpeechRecognition();
+  recognition.lang = 'en-US'; recognition.interimResults = false; recognition.maxAlternatives = 1;
+  recognition.onresult = e => {
+    const transcript = e.results[0][0].transcript;
+    input.value = transcript;
+    micBtn.classList.remove('recording');
+    sendMessage();
+  };
+  recognition.onerror = () => micBtn.classList.remove('recording');
+  recognition.onend   = () => micBtn.classList.remove('recording');
+  micBtn.addEventListener('click', () => {
+    if (micBtn.classList.contains('recording')) {
+      recognition.stop();
+    } else {
+      window.speechSynthesis.cancel();
+      micBtn.classList.add('recording');
+      recognition.start();
+    }
+  });
+} else {
+  micBtn.title = 'Voice not supported in this browser';
+  micBtn.style.opacity = '0.3';
+}
+
+// ── Boot ───────────────────────────────────────────────────
+connect();
+setTimeout(() => {
+  addMessage('assistant',
+    'Hello. I\'m Jarvis, your AI assistant.\n\n' +
+    'I can help you with:\n' +
+    '• **Google Drive** — list, search, read your files\n' +
+    '• **Gmail** — read and send emails\n' +
+    '• **Google Docs** — read and write documents\n' +
+    '• **Web Search** — search anything on Google\n\n' +
+    'Click 🎤 to speak, or just type below. Use **🔧 Activity** to see tool calls.');
+}, 500);
+</script>
+</body>
+</html>

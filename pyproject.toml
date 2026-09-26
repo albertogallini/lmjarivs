@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jarvis-code"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.27", "mcp<2"]
+
+[project.scripts]
+jarvis-code = "cli.jarvis_code:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cli*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: tests that call the live LM Studio model",
+]
