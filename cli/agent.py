@@ -8,14 +8,15 @@ Context management strategy (in order of preference):
   3. Hard drop oldest messages — last resort
 """
 from __future__ import annotations
-import asyncio, json, re
+import ast, asyncio, json, re
 from datetime import date
 from pathlib import Path
 
 import httpx
 
 from .tools import OPENAI_TOOLS, dispatch, find_venv
-from .ui import show_tool_call, show_tool_result, StreamPrinter, console, run_stats_tick_tool
+from .ui import (show_tool_call, show_tool_result, StreamPrinter, console,
+                 run_stats_tick_tool, run_stats_update_ctx, run_stats_tick_stall)
 
 LMSTUDIO_URL = "http://localhost:1234/v1/chat/completions"
 
@@ -56,9 +57,17 @@ def _trim(history: list[dict], budget: int) -> list[dict]:
     """
     Last-resort trim: drop oldest messages (after system prompt) until under budget.
     history is a per-round copy so drops here don't affect conversation.
+
+    Never pops index 1: history[0] is the system prompt and history[1] is
+    always the anchor "user" message (the original task, or the digest
+    _compress_history inserts under role "user") — never a later message.
+    Live testing found that popping it (the old i=1 start) can leave the
+    array with no user-role message at all after several trim rounds, which
+    some chat templates hard-require and refuse to render ("No user query
+    found in messages"), crashing every subsequent call identically.
     """
     total = _ctx_chars(history)
-    i = 1
+    i = 2
     while total > budget and i < len(history) - 2:
         removed = history.pop(i)
         total -= len(json.dumps(removed))
@@ -88,6 +97,7 @@ async def _compress_history(
     payload = {
         "model": model,
         "temperature": 0.1,
+        "frequency_penalty": 0.4, "presence_penalty": 0.2,
         "max_tokens": min(max_tokens, 1024),
         "stream": True,
         "messages": [
@@ -100,7 +110,7 @@ async def _compress_history(
         ],
     }
     try:
-        digest, _ = await _stream_llm(payload)
+        digest, _, _ = await _stream_llm(payload)
     except Exception:
         return   # compression is best-effort; if it fails, continue without it
     if not digest:
@@ -137,7 +147,7 @@ CODEBASE:
 {codebase_ctx}
 
 TOOLS:
-  run_command(cmd)      — PRIMARY tool for all shell work: cat, grep, wc, python, pytest, git …
+  run_command(cmd)      — PRIMARY tool for all shell work: cat, grep, wc, python, pytest, git, curl …
   edit_file(path, old_string, new_string) — PRIMARY tool for changing an EXISTING file.
                             old_string must match the file's current content byte-for-byte
                             (copy it verbatim from a sed/run_command output — never retype
@@ -153,17 +163,57 @@ TOOLS:
                             • how a library/API works before writing code
                             • the meaning of an error message you cannot fix from context alone
                             • a Python pattern or algorithm you are unsure about
+                            • YOU ARE STUCK — an approach has already failed 2+ times in a row
+                              and you don't know why; search the exact error message or what
+                              you're trying to do BEFORE trying yet another blind variation
                           Search FIRST, then write code. Max 2 searches per sub-task.
+  search_github(query, search_type) — GitHub search via MCP; use when asked to find an existing
+                            repository, library, or code example ON GITHUB, when you want a
+                            real reference implementation for a non-trivial algorithm, or — same
+                            as search_web — when you're STUCK and a working example would get
+                            you unblocked faster than guessing again.
+                            search_type="repositories" (default) finds relevant projects;
+                            search_type="code" finds actual source snippets. Max 2 calls/sub-task.
   Avoid read_file/list_files/search_codebase — use run_command instead.
   ALL grep/find searches must target the file being modified, not external modules.
 
+🔧 GIT / CURL — both run via run_command, no special tool needed:
+  git: status/diff/log/add/commit/branch/checkout/stash are all fine to run freely — they're
+       local and reversible. NEVER run `git push`, `git push --force`, `git reset --hard`,
+       `git clean -f`, or delete/overwrite a branch UNLESS the user's message explicitly asks
+       for that specific action — these affect the remote or discard work, and a casual "save
+       my changes" or "commit this" means commit locally, not push. If asked to push and the
+       push is rejected (diverged branch), do not force-push — report it and ask.
+       NEVER use --no-verify. Before an operation that could discard uncommitted work
+       (checkout/restore/reset/clean), run `git status` first.
+  curl: fine for fetching docs/API responses/checking a URL. Always pass -s (silent) and
+        -m <seconds> (timeout) explicitly — the default run_command timeout is 30s, which a
+        slow host can exceed; pass run_command's own timeout arg higher too if needed. Never
+        pipe curl output into a shell (`curl ... | bash`, `| sh`) — fetch and inspect first.
+
+⛔ QUESTIONS ARE NOT TASKS — ANSWER, DON'T ACT:
+  If the user's message is asking FOR INFORMATION ("how do I run X", "what's the command
+  for Y", "give me the command to...", "what does this function do") — just ANSWER in
+  plain text. Do NOT run commands, edit files, or try to fix unrelated problems you
+  happen to know about from earlier in the conversation. A request for a command line is
+  satisfied by TYPING that command line as text, not by executing it. Only use tools if
+  you must inspect the current file/directory state to answer accurately — one quick,
+  read-only check is fine; going off to debug or fix something nobody asked about is not.
+
 GENERAL WORKFLOW: read-target → plan (output numbered list) → edit_file → verify → done.
 
-⛔ ABSOLUTE RULE — NO NEW FUNCTION DEFS:
-  NEVER add a new `def` block anywhere in the file. Not a helper. Not a nested function.
-  Not a module-level function. OPTIMIZATION means adding pre-computation INSIDE an existing
-  function body, BEFORE its loop. A patch that increases grep -c "^def " is ILLEGAL.
-  STEP 4's def-count guard will detect this and you must undo the patch.
+⛔ NO NEW FUNCTION DEFS — SCOPED TO OPTIMIZATION/EFFICIENCY TASKS ONLY:
+  This rule applies ONLY when the AUTO-TRIGGER below fires (optimization/inefficiency
+  tasks). It does NOT apply to refactoring/consolidation/extraction tasks — if the task
+  asks you to "extract", "consolidate", "deduplicate", or "share" logic into a helper,
+  adding a new `def` is the CORRECT and EXPECTED outcome; do not undo it and do not
+  treat grep -c "^def " increasing as an error for those tasks.
+  For an optimization/efficiency task specifically: NEVER add a new `def` block anywhere
+  in the file. Not a helper. Not a nested function. Not a module-level function.
+  OPTIMIZATION means adding pre-computation INSIDE an existing function body, BEFORE its
+  loop. A patch that increases grep -c "^def " is ILLEGAL for THIS task type only.
+  STEP 4's def-count guard will detect this and you must undo the patch — again, only
+  for optimization/efficiency tasks, never for extraction/consolidation tasks.
 
 🔍 AUTO-TRIGGER: OPTIMIZATION / INEFFICIENCY TASKS
   When the task contains words like "inefficiency", "inefficient", "optimiz", "O(n",
@@ -271,9 +321,13 @@ EFFICIENCY WORKFLOW — FUNCTION-BY-FUNCTION APPROACH:
   *** NEVER copy or backup the file. NEVER create .bak files.                                           ***
 
 RULES:
-- ⛔ NEVER add new `def` blocks. No new functions. No new helpers. No nested defs.
-  Optimisation = modify EXISTING function bodies only (add pre-computed vars before loops).
-- Change ONLY what the task asks. No import reorder, no rename, no new helpers.
+- ⛔ FOR OPTIMIZATION/EFFICIENCY TASKS ONLY: NEVER add new `def` blocks. No new functions.
+  No new helpers. No nested defs. Optimisation = modify EXISTING function bodies only
+  (add pre-computed vars before loops). If the task instead asks you to extract,
+  consolidate, deduplicate, or share logic into a helper, this rule does NOT apply —
+  adding that new `def` is the point of the task.
+- Change ONLY what the task asks — no unrelated import reorder, no unrelated rename,
+  no new helpers beyond what the task itself calls for.
 - Optimise means make it faster/leaner. Never refactor (extract helpers, rename things) when the task says optimise.
 - ⚠ COPY-ONLY: every identifier in your patch — variable, attribute, key, call — must be
   copy-pasted verbatim from the sed output of the function you just read.
@@ -311,6 +365,53 @@ RULES:
 
 LMSTUDIO_MODELS_URL = "http://localhost:1234/v1/models"
 
+# Proactive-reload bookkeeping for the mlx-engine sustained-load crash (see
+# _reload_model's docstring). Diagnosed live: qwen3-vl-8b-instruct-mlx crashed
+# reliably on roughly the 3rd multi-round agent conversation after a model
+# load, every time, regardless of available system memory — but ran clean
+# when given a fresh reload immediately beforehand. Since each reactive
+# reload (triggered only after a mid-stream crash) itself costs a large
+# transient memory spike (~7GB observed) that can trip an unrelated low-memory
+# kill on a loaded machine, reloading proactively BEFORE the crash — instead
+# of only cleaning up after — avoids the crash's own spike and its knock-on
+# risk. Counts successful completions per process; a real long-running
+# jarvis-code session hits the exact same upstream bug, so this isn't just a
+# test-harness workaround.
+_completions_since_reload = 0
+_PROACTIVE_RELOAD_EVERY = 8
+
+
+async def _wait_until_ready(model: str, timeout: float = 30.0, poll_interval: float = 1.5) -> bool:
+    """
+    Poll LM Studio's /v1/models until `model` actually appears (meaning the
+    engine has finished initializing and is accepting requests), instead of
+    trusting `lms load`'s exit code alone.
+
+    Regression: the CLI command completing just means the load was
+    SUBMITTED, not that the engine has finished warming up — immediately
+    firing the next generation request could hit it mid-initialization and
+    crash it again, burning the SAME retry budget on repeated crash/reload
+    cycles. Diagnosed live: up to 5 crash-reload cycles in a row in one
+    _stream_llm call (exhausting its whole 5-attempt budget) before it
+    finally gave up with a bare "ReadTimeout" and the entire task — several
+    already-written files' worth of real work — was abandoned. A short
+    settling poll here is cheap insurance against that compounding.
+    """
+    models_url = LMSTUDIO_URL.rsplit("/chat/completions", 1)[0] + "/models"
+    deadline = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(models_url)
+            if resp.status_code == 200:
+                ids = {m.get("id", "") for m in resp.json().get("data", [])}
+                if model in ids:
+                    return True
+        except Exception:
+            pass
+        await asyncio.sleep(poll_interval)
+    return False
+
 
 async def _reload_model(model: str) -> bool:
     """
@@ -318,9 +419,12 @@ async def _reload_model(model: str) -> bool:
     mlx-engine bug where the model process crashes under sustained load
     (lmstudio-ai/mlx-engine#157, ml-explore/mlx-lm#1505 — "Slice indices
     must be 32-bit integers") and has to be reloaded from scratch afterward.
-    Returns True if the reload appears to have succeeded.
+    Returns True if the reload appears to have succeeded AND the model is
+    actually ready to serve requests (see _wait_until_ready).
     """
     console.print(f"  [bold yellow]⚠ model crashed — reloading {model}…[/]")
+    unload_proc = None
+    proc = None
     try:
         # Regression: `lms load` on a crashed instance doesn't replace it —
         # it adds a NEW numbered instance (model, model:2, model:3, ...)
@@ -341,8 +445,26 @@ async def _reload_model(model: str) -> bool:
         )
         await asyncio.wait_for(proc.wait(), timeout=90)
         ok = proc.returncode == 0
+        if ok:
+            ok = await _wait_until_ready(model)
     except Exception as e:
         console.print(f"  [dim red]model reload failed: {e}[/]")
+        # Regression: a timed-out `lms unload`/`lms load` subprocess was
+        # never killed — asyncio.wait_for's timeout only stops AWAITING, it
+        # doesn't touch the underlying OS process. A hung `lms` process left
+        # running in the background could then contend with (and slow down)
+        # the NEXT reload attempt's own `lms` invocations, compounding
+        # across repeated crash cycles. Diagnosed live: one task's reload
+        # loop took 80 MINUTES across just 4-5 nominal retry attempts, far
+        # beyond this function's own ~150s-per-attempt timeout ceiling —
+        # orphaned subprocesses piling up is the only thing that explains a
+        # gap that large.
+        for p in (unload_proc, proc):
+            if p is not None and p.returncode is None:
+                try:
+                    p.kill()
+                except ProcessLookupError:
+                    pass
         ok = False
     console.print("  [dim green]model reloaded[/]" if ok else "  [bold red]model reload FAILED[/]")
     return ok
@@ -368,27 +490,209 @@ async def _model_is_crashed_or_unloaded(exc: Exception) -> bool:
     # the backend needs an actual reload, same as the crash cases above.
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500:
         return True
+    # Regression: found live — LM Studio's generation can genuinely stall
+    # mid-stream (lms ps kept showing GENERATING for over an hour with zero
+    # new SSE chunks) with the connection never closing, so httpx never
+    # raises on its own unless given a finite read timeout (see _stream_llm's
+    # httpx.Timeout). Once that timeout fires, a stalled stream is just as
+    # unusable as a crashed one — always reload.
+    if isinstance(exc, httpx.TimeoutException):
+        return True
     return False
 
 
-async def _stream_llm(payload: dict) -> tuple[str, list[dict] | None]:
+# Hard cap on reasoning-only generation (no tool call started yet) per
+# round, in characters (~3000 tokens at ~4 chars/token). Diagnosed live:
+# rambling, non-repeating reasoning burned 35,000+ characters and 14+
+# minutes in a single round with no tool call ever produced — see the
+# check in _stream_llm's SSE loop.
+_MAX_REASONING_CHARS = 12000
+
+
+# Mirrors the system prompt's "QUESTIONS ARE NOT TASKS" rule on the code
+# side (see _build_system) — it tells the model to just answer plain
+# informational requests, but the round loop's own "is this done?" check
+# (below, in the should_nudge logic) only recognized task-completion
+# phrasing ("task complete", "all done", "finished.", ...). An answer to a
+# plain question never uses that phrasing, so should_nudge kept firing on
+# an already-complete answer: begin_round() visibly wiped it off screen and
+# the model regenerated it, over and over. This lets that branch recognize
+# "this turn was a question, and it got a substantial answer" as done too.
+_QUESTION_RE = re.compile(
+    r"^\s*(what|which|who|where|when|why|how|is|are|can|could|would|will|should|"
+    r"do|does|did)\b|^\s*(give me|tell me|show me|list the|list all|explain)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_question(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    return t.endswith("?") or bool(_QUESTION_RE.match(t))
+
+
+# Two sampling profiles for the main round-loop payload (see run()):
+#   _EDIT_SAFE_SAMPLING — low temperature, light repetition penalty. Required
+#     whenever a round might call edit_file: its safety model depends on the
+#     model reproducing file content byte-for-byte in old_string, and a
+#     strong penalty actively fights that copy-fidelity.
+#   _CHAT_SAMPLING — the web-UI agent's normal chat settings. Used for a
+#     round that provably cannot call edit_file (the task is a plain
+#     question — see _looks_like_question), where there is nothing to copy
+#     and a stronger penalty only helps: diagnosed live, a GitHub-search
+#     follow-up ("tell me what you found") looped into repetition 3 times in
+#     a row under the edit-safe settings, on a task that was never going to
+#     touch a file.
+_EDIT_SAFE_SAMPLING = {"temperature": 0.2, "frequency_penalty": 0.2, "presence_penalty": 0.1}
+_CHAT_SAMPLING      = {"temperature": 0.3, "frequency_penalty": 0.4, "presence_penalty": 0.2}
+
+
+def _looks_repetitive(buf: str, tail_len: int = 30, window_mult: int = 6,
+                       min_repeats: int = 3) -> bool:
+    """
+    Cheap live check for a degenerate repetition loop: does the substring at
+    the very end of the buffer already appear at least min_repeats times
+    within a recent window SCALED TO tail_len (window = tail_len *
+    window_mult), rather than a fixed character count?
+
+    Diagnosed live: a model can get stuck regenerating a near-identical
+    phrase indefinitely (observed: "I'll create a README.md file for
+    documentation." repeated hundreds of times, varying only the lead-in
+    words, burning the entire token budget — over 10 minutes on one round
+    producing nothing usable). This doesn't need to know the specific
+    phrase in advance: whatever the CURRENT tail is becomes the needle,
+    which will naturally keep recurring once a loop is underway, regardless
+    of exact wording elsewhere. Cheap enough to run on every streamed
+    chunk — fixed small window, no regex.
+
+    Regression: a FIXED window=600 false-positived on entirely legitimate,
+    non-degenerate output — a markdown list of GitHub repos all sharing the
+    "https://github.com/albertogallini/" URL prefix (~35 chars) tripped
+    this after the 3rd entry and silently truncated a correct answer
+    mid-URL, with no retry (this fires on the LAST wrap-up call too, which
+    has nothing downstream to recover the lost tail). Widening tail_len to
+    dodge it broke two existing regressions (varying_lead_in only has a
+    ~44-char window before the lead-in text itself starts differing) —
+    tail_len alone couldn't thread both needles at once; 44 was the ONLY
+    value that satisfied every case, too fragile to trust.
+    The real distinguishing signal is DENSITY, not substring length: a
+    genuine loop repeats almost back-to-back (tight), while this list's
+    shared prefix recurs sparsely (each occurrence separated by substantial
+    unique content — different repo names/descriptions). Scaling the
+    window to tail_len instead of a fixed 600 directly encodes "the
+    repeats must be clustered close together", which cleanly resolves both
+    at the ORIGINAL tail_len=30 — verified empirically against 2-item,
+    4-item, and 8-item legitimate lists (none flagged) and all three
+    genuine-repetition cases (all still caught, just as fast as before).
+    """
+    if len(buf) < tail_len * min_repeats:
+        return False
+    window = tail_len * window_mult
+    tail = buf[-window:]
+    needle = tail[-tail_len:]
+    return tail.count(needle) >= min_repeats
+
+
+async def _stream_llm(
+    payload: dict, printer: "StreamPrinter | None" = None,
+) -> tuple[str, list[dict] | None, "str | None"]:
     """
     Call LM Studio with stream=True.
-    Returns (content_text, tool_calls_list_or_None).
+    Returns (content_text, tool_calls_list_or_None, stall_reason).
+
+    printer, if given, is a StreamPrinter shared across an entire task (see
+    run()) whose Live view — and persistent status footer — stays open
+    across every round; this call only clears its per-round preview
+    (begin_round) and never closes it. If omitted, a private throwaway
+    printer is created and fully closed before returning, unchanged from
+    the original one-shot-per-call behavior (used by _compress_history,
+    compress_file, and orchestrator.discover).
+
+    stall_reason is None on a normal round, otherwise one of:
+      "repetition" — an exact-phrase repetition loop was detected and the
+                      generation was aborted early (_looks_repetitive).
+      "rambling"   — reasoning ran past _MAX_REASONING_CHARS with no tool
+                      call ever started (varied, non-repeating indecision).
+      "budget"     — the response was genuinely cut off by max_tokens
+                      (finish_reason == "length") with NO real visible
+                      content and NO tool call produced — every token went
+                      to hidden reasoning_content.
+    Regression: these three were originally folded into one boolean
+    (reasoning_exhausted_budget), so the caller printed "reasoning exhausted
+    the token budget" even when the real cause was "repetition"/"rambling"
+    — both of which abort WELL BEFORE the budget is actually exhausted, so
+    the message was simply false in those cases. Callers should only show
+    budget-exhaustion wording for "budget"; the other two are common enough
+    mid-task that they're surfaced via run_stats_tick_stall()'s footer
+    indicator instead of a scrolling console line per occurrence.
+    Diagnosed live: qwen/qwen3.5-9b can burn its entire completion budget
+    "thinking" (49 tokens spent deliberating how to say "hello" in one
+    word, in one sanity check) and never emit an answer or tool call at
+    all. Across several rounds with a several-thousand-token budget each,
+    this reproduced a genuine multi-hour hang with zero progress — every
+    round silently re-triggered the same failure. Callers must treat any
+    non-None stall_reason as requiring a corrective nudge, not as a real
+    (if verbose) answer to append to the conversation.
     Retries up to 3 times on 5xx errors (LM Studio internal errors), and
     auto-reloads the model (see _reload_model) if it crashed mid-stream.
     """
+    global _completions_since_reload
     payload = {**payload, "stream": True}
-    _timeout = httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0)
+    # Regression: read=None (unbounded) meant a genuinely stalled generation
+    # — LM Studio stuck GENERATING with the connection open but no new SSE
+    # chunks ever arriving — hung this call forever. httpx.Timeout's read
+    # timeout resets on every chunk received, so a slow-but-progressing
+    # stream (including long reasoning) is unaffected; only a true stall
+    # with no data at all for 180s trips it.
+    _timeout = httpx.Timeout(connect=10.0, read=180.0, write=60.0, pool=10.0)
     last_exc: Exception | None = None
+    owns_printer = printer is None
+    active_printer = printer if printer is not None else StreamPrinter()
+
+    if _completions_since_reload >= _PROACTIVE_RELOAD_EVERY:
+        await _reload_model(payload["model"])
+        _completions_since_reload = 0
 
     for _attempt in range(5):
+        attempt_payload = payload
+        if _attempt > 0 and "temperature" in payload:
+            # Live testing found a deterministic crash loop: at low
+            # temperature (0.1), a crash-triggering generation gets replayed
+            # near byte-for-byte on every retry since nothing about the
+            # request changed, so the same MLX engine crash (mlx-engine#157)
+            # fires again and again until attempts are exhausted. Nudging
+            # temperature up a little each retry gives the resampled
+            # generation a real chance to diverge from whatever triggered it.
+            bumped = min(payload["temperature"] + 0.1 * _attempt, 0.7)
+            attempt_payload = {**payload, "temperature": bumped}
+            # mlx-engine#157's own error text — "Slice indices must be 32-bit
+            # integers" — points at a length/position-related overflow, and
+            # this crash is diagnosed to hit disproportionately on large
+            # single-shot completions (e.g. one write_file call generating a
+            # multi-hundred-line file at max_tokens=32000, as configured
+            # live: 4 crash-reload cycles in a row writing a Riemann-zeta
+            # plotting module, vs. rare/absent on short completions all
+            # session). Shrinking the request on retry — alongside the
+            # existing temperature bump — gives the model a real chance to
+            # produce something SHORTER that doesn't hit the same trigger,
+            # instead of replaying a near-identical oversized generation
+            # against the same bug every time. Floor of 4096 still allows
+            # a substantial file; never raise above whatever the caller
+            # actually asked for.
+            if "max_tokens" in payload and payload["max_tokens"]:
+                shrunk = max(int(payload["max_tokens"] * (0.6 ** _attempt)), 4096)
+                attempt_payload["max_tokens"] = min(shrunk, payload["max_tokens"])
         content_buf = ""
+        real_content_len = 0
+        finish_reason: str | None = None
+        stall_kind: str | None = None  # "repetition" | "rambling", set below
         tool_calls_buf: dict[int, dict] = {}
-        printer = StreamPrinter()
+        active_printer.begin_round()
+        printer = active_printer  # local alias — unchanged call sites below
         try:
             async with httpx.AsyncClient(timeout=_timeout) as client:
-                async with client.stream("POST", LMSTUDIO_URL, json=payload) as resp:
+                async with client.stream("POST", LMSTUDIO_URL, json=attempt_payload) as resp:
                     if resp.status_code >= 400:
                         await resp.aread()   # buffer body so .text is readable below
                     resp.raise_for_status()
@@ -408,18 +712,64 @@ async def _stream_llm(payload: dict) -> tuple[str, list[dict] | None]:
                         if not chunk.get("choices"):
                             continue
 
-                        delta = chunk["choices"][0].get("delta", {})
+                        choice = chunk["choices"][0]
+                        if choice.get("finish_reason"):
+                            finish_reason = choice["finish_reason"]
+                        delta = choice.get("delta", {})
 
                         if delta.get("content"):
                             token = delta["content"]
                             printer.write(token)
                             content_buf += token
+                            real_content_len += len(token)
 
                         # Some models (e.g. Qwen3 fablevibes) emit <tool_call> XML
                         # inside reasoning_content instead of the tool_calls field.
                         # Collect it silently into content_buf so the XML fallback fires.
                         if delta.get("reasoning_content"):
-                            content_buf += delta["reasoning_content"]
+                            reasoning_token = delta["reasoning_content"]
+                            printer.write_reasoning(reasoning_token)
+                            content_buf += reasoning_token
+
+                        if (delta.get("content") or delta.get("reasoning_content")) \
+                                and _looks_repetitive(content_buf):
+                            # Abort the stream now instead of waiting out the
+                            # full token budget — diagnosed live: one round
+                            # stuck like this burned 600+ seconds generating
+                            # 37,000+ characters of the same repeated phrase
+                            # before max_tokens finally cut it off. No point
+                            # paying that cost when the loop is already
+                            # unambiguous after a few repeats.
+                            # UX: this fires often enough mid-task that a full
+                            # scrolling console line per occurrence was pure
+                            # noise (and, worse, the caller used to label it
+                            # "reasoning exhausted the token budget" even
+                            # though this aborts WELL before the budget is
+                            # actually spent). Tick the persistent footer's
+                            # blinking 🔁 counter instead of printing.
+                            run_stats_tick_stall()
+                            printer.flag_stall()
+                            stall_kind = "repetition"
+                            break
+
+                        # Regression: not every runaway round is exact-phrase
+                        # repetition — one diagnosed live rambled through
+                        # 35,000+ VARIED characters ("Actually, let me...",
+                        # "Actually, I realize...") never repeating any
+                        # single phrase verbatim, so _looks_repetitive never
+                        # triggered, yet it still burned 14+ minutes without
+                        # ever committing to a tool call or an answer. Once
+                        # a round has spent this much on reasoning alone
+                        # with no tool call started, cut it off regardless
+                        # of whether it's a clean loop or just endless
+                        # indecision — both cost the same and neither is
+                        # worth waiting out.
+                        if (not tool_calls_buf
+                                and (len(content_buf) - real_content_len) > _MAX_REASONING_CHARS):
+                            run_stats_tick_stall()
+                            printer.flag_stall()
+                            stall_kind = "rambling"
+                            break
 
                         for tc in delta.get("tool_calls", []):
                             idx = tc.get("index", 0)
@@ -433,26 +783,103 @@ async def _stream_llm(payload: dict) -> tuple[str, list[dict] | None]:
                             fn = tc.get("function", {})
                             if fn.get("name"):
                                 buf["function"]["name"] += fn["name"]
+                                printer.write_tool_call_name(buf["function"]["name"])
                             if fn.get("arguments"):
                                 buf["function"]["arguments"] += fn["arguments"]
-            printer.finish()
+            if owns_printer:
+                active_printer.finish()
             tool_calls = list(tool_calls_buf.values()) if tool_calls_buf else None
-            # Return content_buf (includes reasoning_content XML) so XML fallback can parse it.
+            _completions_since_reload += 1
+
+            # ── fallback tool-call parsing (some models emit <tool_call> XML
+            # or similar text markup inside reasoning_content/content instead
+            # of the real tool_calls field) — must run on the FULL merged
+            # buffer (content_buf), not just real content, since that's
+            # exactly where these show up. Done HERE rather than in the
+            # caller so the caller never has to see the merged buffer at all
+            # (see the real_content cleanup right below).
+            _fallback_tool_calls = False
+            if not tool_calls and content_buf:
+                for parser, prefix in ((_parse_xml_calls, "xml"),
+                                        (_parse_tool_request_calls, "treq"),
+                                        (_parse_qwen_tool_calls, "qtc")):
+                    found = parser(content_buf)
+                    if found:
+                        tool_calls = [
+                            {"id": f"{prefix}_{i}", "type": "function",
+                             "function": {"name": n, "arguments": json.dumps(a)}}
+                            for i, (n, a) in enumerate(found)
+                        ]
+                        _fallback_tool_calls = True
+                        break
+
+            if stall_kind:
+                stall_reason = stall_kind
+            elif (finish_reason == "length" and not tool_calls and real_content_len == 0
+                    and len(content_buf) > 0):
+                stall_reason = "budget"
+            else:
+                stall_reason = None
+
+            # Regression: content_buf is content+reasoning_content CONCATENATED
+            # (needed above for fallback parsing) — returning it as-is handed
+            # the caller a final answer with the model's narration/self-talk
+            # ("The system is telling me I've been stuck in a loop...")
+            # prepended to the real text. Diagnosed live: a GitHub-search
+            # follow-up's forced-summary answer came back with that preamble
+            # eating enough of max_tokens that the real repo list got cut off
+            # mid-sentence. A reasoning model emits reasoning_content BEFORE
+            # content chronologically, so the real answer is the TAIL of
+            # content_buf of length real_content_len — strip the rest.
+            # Skipped when a tool call came from THIS call's native
+            # tool_calls field (as opposed to fallback-parsed from text): any
+            # accompanying content is legitimately real OpenAI-style preamble
+            # text, not reasoning narration, and must not be discarded.
+            if _fallback_tool_calls:
+                final_content = None
+            elif 0 < real_content_len < len(content_buf):
+                final_content = content_buf[-real_content_len:]
+            else:
+                final_content = content_buf
             # Visible terminal output was already printed by printer.write().
-            return content_buf, tool_calls
-        except (httpx.HTTPStatusError, RuntimeError) as exc:
+            return final_content, tool_calls, stall_reason
+        except (httpx.HTTPStatusError, httpx.TimeoutException, RuntimeError) as exc:
             last_exc = exc
             if _attempt >= 4:
+                if owns_printer:
+                    active_printer.finish()  # don't leak an open Live on final failure
                 raise
-            # RuntimeError (mid-stream crash) and any 5xx/the "no models
-            # loaded" 400 all mean the backend is unusable until reloaded —
-            # a plain sleep+retry doesn't fix any of these (confirmed: a
-            # persistent 500 survived 10 sleep-only retries across ~10 min
-            # without recovering). Anything else (e.g. a genuine 4xx client
-            # error from a malformed request) isn't recoverable by reloading
-            # or retrying — raise immediately.
+            # RuntimeError (mid-stream crash), any 5xx/the "no models loaded"
+            # 400, and a stalled-stream TimeoutException all mean the backend
+            # is unusable until reloaded — a plain sleep+retry doesn't fix
+            # any of these (confirmed: a persistent 500 survived 10 sleep-
+            # only retries across ~10 min without recovering, and a stalled
+            # GENERATING state was observed to persist for over an hour with
+            # no timeout at all before the read timeout above existed).
+            # Anything else (e.g. a genuine 4xx client error from a malformed
+            # request) isn't recoverable by reloading or retrying — raise
+            # immediately.
             if await _model_is_crashed_or_unloaded(exc):
-                await _reload_model(payload["model"])
+                reloaded = await _reload_model(payload["model"])
+                _completions_since_reload = 0
+                if not reloaded:
+                    # Regression: this return value used to be discarded
+                    # entirely — a FAILED reload (timed out, lms CLI
+                    # errored, model never reappeared in /v1/models) still
+                    # blindly `continue`d straight into another generation
+                    # attempt against a backend just confirmed NOT ready,
+                    # instead of failing fast. Each such wasted attempt
+                    # could cost minutes (reload timeouts + the 180s stream
+                    # read timeout), compounding across the retry budget
+                    # into extremely long hangs — diagnosed live, one task
+                    # took 80 minutes to finally give up. If reload
+                    # explicitly failed, don't burn the rest of the budget
+                    # hoping the next attempt magically differs — raise now
+                    # so the caller's graceful-fallback path (see run())
+                    # reports back promptly instead.
+                    if owns_printer:
+                        active_printer.finish()
+                    raise
                 continue
             raise
 
@@ -466,6 +893,7 @@ async def compress_file(path: str, content: str, model: str, max_tokens: int) ->
     payload = {
         "model": model,
         "temperature": 0.1,
+        "frequency_penalty": 0.4, "presence_penalty": 0.2,
         "max_tokens": min(max_tokens, 2048),
         "messages": [
             {"role": "system", "content":
@@ -477,11 +905,57 @@ async def compress_file(path: str, content: str, model: str, max_tokens: int) ->
              f"```\n{content[:20000]}\n```"},
         ],
     }
-    text, _ = await _stream_llm(payload)
+    text, _, _ = await _stream_llm(payload)
     return text or "[compression failed]"
 
 
 # ── automatic post-write safety check ────────────────────────────────────────
+
+def _always_terminates(stmt: ast.stmt) -> bool:
+    """True if `stmt` unconditionally ends control flow in its block (so
+    anything after it in that same block is unreachable). Covers not just a
+    bare return/raise/break/continue but compound if/try statements where
+    EVERY branch terminates — e.g. a try whose body and every except handler
+    return is just as terminal as a single `return`, and dead code left after
+    one (observed live: an under-scoped edit left a whole leftover
+    try/except tacked onto the end of a helper whose own try/except already
+    returned in every branch) needs the same detection."""
+    if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+        return True
+    if isinstance(stmt, ast.If) and stmt.orelse:
+        return _always_terminates(stmt.body[-1]) and _always_terminates(stmt.orelse[-1])
+    if isinstance(stmt, ast.Try):
+        if stmt.finalbody:
+            return _always_terminates(stmt.finalbody[-1])
+        if not stmt.handlers:
+            return False
+        return (_always_terminates(stmt.body[-1])
+                and all(h.body and _always_terminates(h.body[-1]) for h in stmt.handlers))
+    return False
+
+
+def _find_unreachable_code(tree: ast.AST) -> list[int]:
+    """
+    Line numbers of statements following a statement that _always_terminates
+    in the same block. Live testing showed a real, recurring failure mode: an
+    edit_file replacement whose old_string covered only PART of a function
+    (e.g. up through its signature or first return) leaves the original tail
+    of that function dangling afterward — syntactically valid since it just
+    becomes dead code, so py_compile and pyflakes both miss it, but it means
+    the "old" logic never actually got removed as the task asked.
+    """
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(node, field, None)
+            if not isinstance(block, list):
+                continue
+            for i, stmt in enumerate(block[:-1]):
+                if _always_terminates(stmt):
+                    lines.append(block[i + 1].lineno)
+                    break  # one report per block is enough
+    return sorted(set(lines))
+
 
 def _auto_syntax_check(path: str, root: Path) -> str | None:
     """
@@ -507,6 +981,21 @@ def _auto_syntax_check(path: str, root: Path) -> str | None:
                  if l.strip() and not l.startswith("[exit") and not l.startswith("[no output")]
         if lines:
             return f"UNDEFINED NAMES in {path}:\n" + "\n".join(lines)
+        # Unreachable-code scan — only meaningful once the file parses cleanly
+        try:
+            tree = ast.parse(p.read_text())
+        except (SyntaxError, OSError):
+            tree = None
+        if tree is not None:
+            unreachable = _find_unreachable_code(tree)
+            if unreachable:
+                return (
+                    f"UNREACHABLE CODE in {path} at line(s) {', '.join(map(str, unreachable))}: "
+                    f"statement(s) follow an unconditional return/raise/break/continue in the "
+                    f"same block and can never execute. This usually means an edit only replaced "
+                    f"part of a function and left the old tail behind — check whether that dead "
+                    f"code should be removed."
+                )
         return "syntax OK"
 
     if p.suffix in (".js", ".ts", ".jsx", ".tsx"):
@@ -545,6 +1034,29 @@ _TOOL_REQUEST_RE = re.compile(r"\[?TOOL_REQUEST\]?\s*(\{.*?\})\s*\[END_TOOL_REQU
 def _parse_tool_request_calls(text: str) -> list[tuple[str, dict]]:
     calls = []
     for m in _TOOL_REQUEST_RE.finditer(text):
+        try:
+            obj = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        name = obj.get("name")
+        args = obj.get("arguments", {})
+        if name and isinstance(args, dict):
+            calls.append((name, args))
+    return calls
+
+
+# Qwen's own chat-template tool-call syntax (<tool_call>{json}</tool_call>) —
+# observed live: qwen3-vl-8b-instruct-mlx sometimes emits this as plain text
+# content instead of a structured API tool_calls entry (LM Studio's OpenAI-
+# compatible layer didn't wrap it), so without this fallback the call is
+# silently dropped and the round is wasted or the file never gets its
+# intended edit at all.
+_QWEN_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+
+def _parse_qwen_tool_calls(text: str) -> list[tuple[str, dict]]:
+    calls = []
+    for m in _QWEN_TOOL_CALL_RE.finditer(text):
         try:
             obj = json.loads(m.group(1))
         except json.JSONDecodeError:
@@ -657,6 +1169,26 @@ def assess_task_risk(
     )
 
 
+async def _ask_confirm_paused(printer: StreamPrinter, confirm_edit, name: str,
+                               args: dict, root: Path) -> bool:
+    """
+    Await confirm_edit with the task's Live view paused for the duration.
+    Regression: the confirmation dialog's blocking console.input() runs
+    through prompt_toolkit's own run_in_terminal — a second, independent
+    terminal-control mechanism — while Rich's Live kept repainting in the
+    background (its footer ticks every ~125ms) the whole time, racing with
+    and visually swallowing the prompt text. From the user's side this
+    looked exactly like the session had silently frozen: no visible prompt,
+    no visible progress, just the last output sitting there — when it was
+    actually just waiting on input nobody could see to answer.
+    """
+    printer.pause()
+    try:
+        return await confirm_edit(name, args, root)
+    finally:
+        printer.resume()
+
+
 # ── main agent loop ───────────────────────────────────────────────────────────
 
 async def run(
@@ -666,18 +1198,29 @@ async def run(
     language: str,
     conversation: list[dict],
     *,
-    model: str      = "qwen2.5-coder-7b-instruct",
+    model: str      = "qwen/qwen3.5-9b",
     max_tokens: int = 8192,
     max_rounds: int = 24,
     context_budget: int = 32000,
+    confirm_edit: "Callable[[str, dict, Path], Awaitable[bool]] | None" = None,
 ) -> str:
     """
     Run the coding agent. Mutates conversation in place.
     Returns the final assistant text.
     Raises asyncio.CancelledError if interrupted (Ctrl-C).
+
+    confirm_edit, if given, is awaited before every edit_file/write_file
+    dispatch with (name, args, root) and must return True to proceed or
+    False to skip that call — the interactive REPL wires this to an actual
+    diff-preview confirmation prompt; every other caller (tests, one-shot
+    mode, orchestrator ticket dispatch) leaves it None, which applies every
+    edit immediately exactly as before this was added.
     """
     system = _build_system(codebase_ctx, root, language, context_budget)
     conversation.append({"role": "user", "content": task})
+    # Computed once per task (not per round) — see the sampling-profile
+    # comment where it's used, in the main round-loop payload below.
+    _task_is_question = _looks_like_question(task)
     call_counts: dict[str, int] = {}
     compress_threshold = int(context_budget * 0.70)   # compress at 70 % full
     _empty_search_streak = 0          # consecutive empty grep/find results
@@ -687,9 +1230,46 @@ async def run(
     _fn_reads_since_patch: int = 0     # consecutive function reads without a patch
     _any_edit_attempted: bool = False  # has edit_file/write_file been CALLED (even if it failed)?
     _any_edit_success: bool = False    # ...and at least one of those calls actually wrote something
+    _any_tool_called: bool = False     # has ANY tool been called this task (edit or otherwise)?
+    _tool_result_cache: dict[str, str] = {}  # name:args key → result, for non-edit tools only
     _consecutive_failures: int = 0     # consecutive [error]/[skipped] tool results (any tool)
     _rounds_since_edit_success: int = 0  # rounds elapsed since the last successful edit_file/write_file
-    _syntax_error_file: str | None = None  # path currently left mid-syntax-error by a prior edit
+    # Regression: unlike a failed tool call, a reasoning-exhausted/repetition-
+    # aborted round `continue`s straight to the next round WITHOUT ever
+    # touching _consecutive_failures — so it had no circuit breaker at all.
+    # Diagnosed live: a single follow-up question triggered 10+ consecutive
+    # repetition-aborts and two model crashes with zero progress, because
+    # nothing forced a stop. Tracked and hard-capped separately below.
+    _reasoning_stall_streak: int = 0
+    _syntax_error_file: str | None = None  # path currently left with a syntax error OR undefined-name issue by a prior edit
+    # Ground truth for "is the file actually still broken" — covers BOTH auto-check
+    # failure types (SYNTAX ERROR and UNDEFINED NAMES), only cleared when a
+    # SUBSEQUENT edit_file/write_file to that path passes the auto check clean.
+    # Deliberately NOT cleared by a mere read: live testing showed the model can
+    # clear the "must re-read" UX gate below by reading the file, then declare the
+    # task done without ever actually re-patching it, and a shared flag let that
+    # false "done" slip past the should_nudge/_finalize guard.
+    _edit_blocked_pending_reread: str | None = None  # UX-only: forces a fresh read before the next edit_file on this path
+
+    # One printer for the whole task (not one per LLM call) so its Live view
+    # — and the persistent status footer it now renders — stays open across
+    # every round instead of flickering closed/reopened. This also replaced
+    # a separate prompt_toolkit toolbar Application the REPL used to run
+    # concurrently; two independent libraries both doing raw terminal
+    # cursor control corrupted each other's output (see StreamPrinter's and
+    # _status_footer's docstrings in cli/ui.py for the full story).
+    printer = StreamPrinter()
+    # Regression: start() used to run lazily on the first streamed token
+    # (write()/write_reasoning()/write_tool_call_name()). This model does
+    # hidden chain-of-thought before its first visible token, so there was a
+    # real gap — sometimes many seconds — right after the user hits Enter
+    # where run_stats_start() has already fired but no Live view exists yet:
+    # the status footer (elapsed time, tool count) was invisible exactly
+    # when it's most useful, during the silent "thinking" phase. Starting
+    # the Live immediately makes the footer (ticking elapsed time) and the
+    # "Jarvis" label appear right away, with blank main content until the
+    # first real token arrives.
+    printer.start()
 
     def _finalize(text: str) -> str:
         """
@@ -710,7 +1290,15 @@ async def run(
         match the modify-task keywords even though the goal is still to edit
         a file established earlier in the conversation.
         """
+        printer.finish()  # close the task-level Live/footer — this is the only return path
         text = text or ""
+        if _syntax_error_file:
+            return (
+                f"⚠️ **{_syntax_error_file} was left with an unresolved syntax error or "
+                f"undefined-name issue and it was never fixed — the file will not run as-is.** "
+                f"The last edit introduced the problem (see the [AUTO-CHECK] above) and no "
+                f"subsequent read/patch corrected it before the turn ended.\n\n---\n\n" + text
+            )
         if _any_edit_success:
             return text
         if _any_edit_attempted:
@@ -743,46 +1331,117 @@ async def run(
         # Step 3: build per-round history and hard-trim as last resort
         history = [{"role": "system", "content": system}] + conversation
         _trim(history, context_budget)
+        run_stats_update_ctx(_ctx_chars(history))
 
         payload = {
             "model": model,
             "messages": history,
             "tools": OPENAI_TOOLS,
             "tool_choice": "auto",
-            # Lowered from 0.3: edit_file's whole safety model depends on the
-            # model reproducing file content byte-for-byte in old_string —
-            # sampling randomness at each token compounds over a multi-line
-            # block into frequent copy errors even moments after a fresh
-            # read. 0.1 matches the other two _stream_llm call sites in this
-            # file (context digest, file compression), which already use it
-            # for the same reason: precision over creativity for a coding agent.
-            "temperature": 0.1,
+            # Split sampling profile (see _EDIT_SAFE_SAMPLING/_CHAT_SAMPLING
+            # above _stream_llm): a question-phrased task (_looks_like_question)
+            # can never legitimately call edit_file — the system prompt's
+            # "QUESTIONS ARE NOT TASKS" rule tells the model to just answer —
+            # so there is nothing to protect copy-fidelity FOR, and it gets
+            # the stronger anti-repetition chat settings instead. Diagnosed
+            # live: a GitHub-search follow-up ("tell me what you found") used
+            # the edit-safe settings by default (every round shared one
+            # payload regardless of task type) and looped into repetition 3
+            # times in a row on a task that was never going to touch a file.
+            # A modify-style task keeps the gentle settings for every round,
+            # since edit_file could legitimately be called in any of them —
+            # see the comment on _EDIT_SAFE_SAMPLING for why low temperature/
+            # weak penalty matters there.
+            **(_CHAT_SAMPLING if _task_is_question else _EDIT_SAFE_SAMPLING),
             "max_tokens": max_tokens,
         }
 
-        content, tool_calls = await _stream_llm(payload)
+        # XML/TOOL_REQUEST/Qwen-native <tool_call> fallback parsing now
+        # happens inside _stream_llm itself (it needs the raw merged
+        # content+reasoning_content buffer, which is no longer exposed here —
+        # see the "real_content cleanup" comment there for why).
+        try:
+            content, tool_calls, stall_reason = await _stream_llm(payload, printer)
+        except (httpx.HTTPStatusError, httpx.TimeoutException, RuntimeError) as exc:
+            # Regression: _stream_llm exhausting its crash-reload retry
+            # budget (see _wait_until_ready/_reload_model) used to propagate
+            # all the way out of run() uncaught, abandoning the WHOLE turn —
+            # including real work already done (several files could already
+            # be written to disk) — as a bare "⚠ agent error: ReadTimeout:"
+            # with no indication anything had succeeded. Files already
+            # written survive regardless (they're on disk, not in this
+            # exception), but the user had no way to know that from the
+            # error alone. Report what actually happened instead of just
+            # the raw exception.
+            console.print(f"  [bold red]model backend unrecoverable this turn[/] "
+                          f"— {type(exc).__name__}: {exc}")
+            summary = (
+                f"⚠️ **The LM Studio backend kept crashing and reload attempts were "
+                f"exhausted ({type(exc).__name__}: {exc}).**\n\n"
+            )
+            if _any_edit_success:
+                summary += (
+                    "Some files were successfully written before this happened — "
+                    "check `git status`/`git diff` to see what's there, then try again "
+                    "to continue from where this left off."
+                )
+            elif _any_tool_called:
+                summary += (
+                    "Some exploration happened but no files were changed yet — "
+                    "safe to just retry."
+                )
+            else:
+                summary += "Nothing was changed yet — safe to just retry."
+            return _finalize(summary)
 
-        # ── XML fallback ───────────────────────────────────────────────────
-        if not tool_calls and content:
-            xml = _parse_xml_calls(content)
-            if xml:
-                tool_calls = [
-                    {"id": f"xml_{round_num}_{i}", "type": "function",
-                     "function": {"name": n, "arguments": json.dumps(a)}}
-                    for i, (n, a) in enumerate(xml)
-                ]
-                content = None
-
-        # ── TOOL_REQUEST fallback ─────────────────────────────────────────
-        if not tool_calls and content:
-            treq = _parse_tool_request_calls(content)
-            if treq:
-                tool_calls = [
-                    {"id": f"treq_{round_num}_{i}", "type": "function",
-                     "function": {"name": n, "arguments": json.dumps(a)}}
-                    for i, (n, a) in enumerate(treq)
-                ]
-                content = None
+        # ── reasoning burned the whole budget, produced nothing usable ────
+        # Diagnosed live: a reasoning model can spend max_tokens entirely on
+        # hidden reasoning_content and never reach an answer or tool call.
+        # Falling through to the normal is_done/is_greeting nudge logic below
+        # would append the raw (often huge) reasoning dump to the
+        # conversation as if it were a real response and nudge generically —
+        # neither addresses the actual problem, so this repeats every round
+        # until max_rounds, burning max_tokens worth of generation time each
+        # time for zero progress. React specifically instead.
+        if not tool_calls and stall_reason:
+            _reasoning_stall_streak += 1
+            if stall_reason == "budget":
+                # Only genuinely true for this reason — "repetition" and
+                # "rambling" both abort WELL BEFORE max_tokens is reached
+                # (see _stream_llm's docstring), so printing this wording
+                # for those was simply false. Those two are shown via the
+                # footer's blinking 🔁 counter (ticked inside _stream_llm)
+                # instead — they fire often enough mid-task that a full
+                # console line per occurrence was pure noise.
+                console.print(f"  [bold red]reasoning exhausted the token budget[/] "
+                              f"— no answer or tool call produced, nudging directly "
+                              f"({_reasoning_stall_streak}/3)")
+            if _reasoning_stall_streak >= 3:
+                # Circuit breaker: this failure mode used to be able to repeat
+                # indefinitely (no round-count limit at all, unlike a failed
+                # tool call) — diagnosed live at 10+ consecutive occurrences
+                # plus two model crashes for a single follow-up question, with
+                # zero progress the whole time. Three strikes and stop asking
+                # it to keep trying; report honestly instead.
+                console.print("  [bold red]reasoning stall loop detected[/] — "
+                              "3 consecutive reasoning-budget/repetition failures, forcing a summary")
+                conversation.append({"role": "user", "content":
+                    "[System: your last 3 responses in a row each burned the entire token "
+                    "budget on internal reasoning or repetition without ever producing an "
+                    "answer or tool call. Stop trying the same thing — give a short, direct "
+                    "plain-text answer right now with NO further reasoning and NO tool call, "
+                    "summarising what you know so far, even if incomplete.]"})
+                break
+            conversation.append({"role": "assistant", "content":
+                "[internal reasoning exceeded the token budget — no answer or "
+                "tool call was produced this round]"})
+            conversation.append({"role": "user", "content":
+                "[System: your entire response budget was spent on internal reasoning "
+                "and you never produced an answer or tool call. Stop deliberating at "
+                "length — call a tool immediately, or give a short direct answer with "
+                "minimal reasoning.]"})
+            continue
+        _reasoning_stall_streak = 0
 
         # ── no tool calls → final answer (or stall guard) ────────────────
         if not tool_calls:
@@ -798,7 +1457,16 @@ async def run(
             is_greeting = content and len(content.strip()) < 80 and round_num < 4
 
             _nudge_limit = 5
-            if _any_edit_success and content and not is_greeting and not is_not_done:
+            if _syntax_error_file:
+                # A prior edit left the file syntactically broken and nothing
+                # since has fixed it — never trust a "done" answer over that,
+                # no matter how confident it reads. Found live: a ticket's
+                # edit introduced a broken indent, the auto py_compile check
+                # flagged it, but the model produced a plausible completion
+                # summary in the very next round without ever re-reading or
+                # patching the break, and the old logic (below) trusted it.
+                should_nudge = True
+            elif _any_edit_success and content and not is_greeting and not is_not_done:
                 # A real edit already landed on disk and the model stopped
                 # calling tools with a substantial answer that doesn't flag
                 # remaining work — trust it's done. Regression: the old logic
@@ -811,6 +1479,13 @@ async def run(
                 # Once real work has landed, the safe default flips: trust
                 # completion unless there's a concrete signal otherwise.
                 should_nudge = False
+            elif _looks_like_question(task) and content and not is_greeting and not is_not_done:
+                # This turn was phrased as a question/info request, not a
+                # task — it has no "done"/"complete" phrasing to match
+                # below, and never will. A substantial answer with no open-
+                # work signal (is_not_done) is simply finished; see the
+                # _looks_like_question docstring above for the regression.
+                should_nudge = False
             else:
                 should_nudge = (not content or is_greeting or
                                 (not is_done and round_num < max_rounds - 2))
@@ -820,7 +1495,32 @@ async def run(
                 if call_counts[nudge_key] <= _nudge_limit:
                     console.print("  [dim yellow]model stalled — nudging to continue…[/]")
                     conversation.append({"role": "assistant", "content": content or ""})
-                    if not content or is_greeting:
+                    if _syntax_error_file:
+                        _nudge_msg = (
+                            f"[System: {_syntax_error_file} currently has an unresolved SYNTAX "
+                            f"ERROR or UNDEFINED NAMES issue from your last edit (see the "
+                            f"[AUTO-CHECK] above) and it is NOT fixed — do not declare the task "
+                            f"done. Re-read the affected section fresh (e.g. cat/sed the file) "
+                            f"and apply a corrected edit_file call before doing anything else.]"
+                        )
+                    elif (not content or is_greeting) and _any_tool_called:
+                        # Regression: an empty completion mid-task (after a tool
+                        # already ran successfully) fell into the SAME branch as
+                        # a genuinely blank start-of-task response, and got the
+                        # same "run the FIRST tool call now" instruction. The
+                        # model complied literally — re-running the exact same
+                        # tool with identical args it already had a result for,
+                        # instead of just answering from it. Diagnosed live:
+                        # search_github called 3 times in a row for one
+                        # question, each time after an empty round, because
+                        # this message kept telling it to call a tool again.
+                        _nudge_msg = (
+                            "[System: your last response was empty, but you already have a "
+                            "tool result above from earlier this turn — do NOT call that tool "
+                            "(or any tool) again with the same arguments. Write your plain-text "
+                            "answer now using the result you already have.]"
+                        )
+                    elif not content or is_greeting:
                         _nudge_msg = (
                             "[System: you must start executing the task immediately. "
                             "Run the FIRST tool call now — do not greet, do not explain, just run it.]"
@@ -886,6 +1586,7 @@ async def run(
             "tool_calls": tool_calls,
         })
 
+        _any_tool_called = True
         for tc in tool_calls:
             fn   = tc["function"]
             name = fn["name"]
@@ -968,16 +1669,16 @@ async def run(
             # signature fragment duplicated into the file because the second
             # "fix" was aimed at guessed, not real, content). Block edit_file
             # on that same file until a real read (cat/sed/grep) happens.
-            if name == "edit_file" and _syntax_error_file == args.get("path", ""):
+            if name == "edit_file" and _edit_blocked_pending_reread == args.get("path", ""):
                 result = (
-                    f"[BLOCKED: {args.get('path', '')} was left with a syntax error by your last "
-                    f"edit, and you have not re-read it since. Your mental model of its content is "
-                    f"now stale — guessing at another edit_file call from memory is exactly how this "
-                    f"got broken. Read the CURRENT content first: run_command('cat {args.get('path', '')}') "
-                    f"or a narrower sed range, THEN call edit_file with old_string copied verbatim "
-                    f"from that fresh output.]"
+                    f"[BLOCKED: {args.get('path', '')} was left with a syntax error or undefined-name "
+                    f"issue by your last edit, and you have not re-read it since. Your mental model of "
+                    f"its content is now stale — guessing at another edit_file call from memory is "
+                    f"exactly how this got broken. Read the CURRENT content first: "
+                    f"run_command('cat {args.get('path', '')}') or a narrower sed range, THEN call "
+                    f"edit_file with old_string copied verbatim from that fresh output.]"
                 )
-                console.print("  [bold red]edit_file BLOCKED[/] — file has a pending syntax error, read it fresh first")
+                console.print("  [bold red]edit_file BLOCKED[/] — file has a pending syntax/undefined-name issue, read it fresh first")
                 show_tool_result(name, result, ok=False)
                 conversation.append({
                     "role": "tool", "tool_call_id": tc["id"],
@@ -1143,14 +1844,64 @@ async def run(
 
             key = f"{name}:{json.dumps(args, sort_keys=True)}"
             call_counts[key] = call_counts.get(key, 0) + 1
-            if call_counts[key] > 3:
-                result = f"[skipped: same call already made {call_counts[key]-1}×]"
+            if name not in ("edit_file", "write_file") and key in _tool_result_cache:
+                # Regression: even with the empty-completion nudge telling the
+                # model NOT to call a tool again (see _any_tool_called above),
+                # a 9B model doesn't reliably follow that instruction — live
+                # testing showed `curl` re-run 3 times against the real
+                # network for one question, each repeat burning a full LLM
+                # round-trip (and once, hitting a model crash) before it
+                # finally answered from data it already had on the FIRST
+                # call. Prompting alone isn't reliable enough here; this is
+                # the structural backstop — any call identical to one that
+                # already succeeded this task (excluding edit_file/write_file,
+                # whose success/failure is state-dependent and must not be
+                # memoized) returns the cached result instantly, no network/
+                # subprocess re-execution, with the correction placed
+                # directly in the tool result itself — exactly where the
+                # model reads right before its next decision, which is a
+                # stronger signal than a separate nudge message.
+                result = (f"[cached — identical to your call above, already "
+                          f"answered]\n{_tool_result_cache[key]}")
+            elif call_counts[key] > 3:
+                # Regression: a bare "[skipped]" gave no way out — observed live,
+                # the model kept reissuing the exact same overly-clever, broken
+                # sed command (e.g. a regex-range one-liner invalid on macOS BSD
+                # sed) past the skip threshold, burning the whole round budget
+                # without ever falling back to something simpler. Naming a
+                # concrete simple alternative breaks that loop instead of just
+                # blocking the repeat with no path forward.
+                _skip_hint = ""
+                if name == "run_command":
+                    _skip_cmd = args.get("command", "")
+                    if "sed" in _skip_cmd:
+                        _skip_hint = (
+                            " That sed command isn't working — stop retrying it. "
+                            "Use the simple form instead: sed -n 'START,ENDp' <file> "
+                            "(plain line numbers, comma-separated, no regex ranges or "
+                            "braces), or just cat <file> for the whole thing."
+                        )
+                    elif "grep" in _skip_cmd:
+                        _skip_hint = (
+                            " That grep command isn't finding it — stop retrying it. "
+                            "Try head -40 <file> to see the real content instead."
+                        )
+                result = (
+                    f"[skipped: same call already made {call_counts[key]-1}×]"
+                    f"{_skip_hint}"
+                )
+            elif confirm_edit is not None and name in ("edit_file", "write_file") \
+                    and not await _ask_confirm_paused(printer, confirm_edit, name, args, root):
+                result = "[skipped: user declined this change]"
             else:
                 result = dispatch(name, args, root)
                 if name in ("edit_file", "write_file") and not (
                         result.startswith("[error") or result.startswith("[skipped")):
                     _any_edit_success = True
                     _rounds_since_edit_success = 0
+                if name not in ("edit_file", "write_file") and not (
+                        result.startswith("[error") or result.startswith("[skipped")):
+                    _tool_result_cache[key] = result
 
             if result.startswith("[error") or result.startswith("[skipped"):
                 _consecutive_failures += 1
@@ -1227,11 +1978,15 @@ async def run(
 
                 # A real content read of the file that had a pending syntax
                 # error clears the "must re-read before editing again" block
-                # — the model's mental model of the file is fresh again.
-                if (is_file_read and _syntax_error_file
-                        and _syntax_error_file in cmd
+                # — the model's mental model of the file is fresh again. This
+                # only unblocks the NEXT edit attempt; it does not mean the
+                # file is fixed, so _syntax_error_file (the ground truth used
+                # by should_nudge/_finalize) is deliberately left untouched —
+                # only a subsequent passing auto py_compile check clears that.
+                if (is_file_read and _edit_blocked_pending_reread
+                        and _edit_blocked_pending_reread in cmd
                         and not result.startswith("[error")):
-                    _syntax_error_file = None
+                    _edit_blocked_pending_reread = None
 
                 if is_search:
                     no_output = "[no output]" in result
@@ -1239,14 +1994,35 @@ async def run(
                     if no_output and bad_exit:
                         _empty_search_streak += 1
                         console.print(f"  [dim yellow]empty search ({_empty_search_streak}) — guiding LLM to fix command…[/]")
-                        result += (
-                            "\n[SYSTEM: The search returned nothing. This almost certainly means "
-                            "the command syntax is wrong for macOS BSD grep/find, NOT that the "
-                            "pattern is absent from the file. "
-                            "Do: run head -40 on the target file to see its actual content, "
-                            "identify the correct token to grep for, then re-run with "
-                            "grep -En using | (not \\|) for alternation.]"
-                        )
+                        if _empty_search_streak == 1:
+                            # Worth ruling out first: BSD grep/find quirks (\| for
+                            # alternation, GNU-only flags) are a common real cause.
+                            result += (
+                                "\n[SYSTEM: The search returned nothing. This could mean "
+                                "the command syntax is wrong for macOS BSD grep/find "
+                                "(e.g. \\| instead of | for alternation), OR it could mean "
+                                "the pattern genuinely isn't in the file. "
+                                "Do: run head -40 on the target file to check, then re-run "
+                                "with grep -En using | (not \\|) for alternation if needed.]"
+                            )
+                        else:
+                            # Regression: repeating "assume bad syntax" past the first
+                            # miss caused a real stuck loop — the model kept re-querying
+                            # for a function name that legitimately did not exist yet
+                            # (it was checking, before creating it, whether a helper of
+                            # that name was already defined) and never got to the actual
+                            # edit. After one miss, a second consecutive empty search on
+                            # a well-formed command means the pattern is just genuinely
+                            # absent — that's an answer, not a failure to act on.
+                            result += (
+                                "\n[SYSTEM: Still nothing — at this point that's very "
+                                "likely the real, correct answer: the pattern genuinely "
+                                "does not exist in this file (e.g. if you're checking "
+                                "whether a helper function is already defined before "
+                                "creating it, an empty result means it isn't — that's "
+                                "expected and fine). Stop re-searching for it and proceed "
+                                "with your plan.]"
+                            )
                     elif not no_output:
                         # Successful search — elide any temporary file reads we injected
                         _empty_search_streak = 0
@@ -1272,7 +2048,19 @@ async def run(
                 syntax_result = _auto_syntax_check(written_path, root)
                 if syntax_result:
                     result += f"\n\n[AUTO-CHECK] {syntax_result}"
-                    _syntax_error_file = written_path if "SYNTAX ERROR" in syntax_result else None
+                    # Regression: UNDEFINED NAMES/UNREACHABLE CODE used to be reported but
+                    # never enforced — unlike SYNTAX ERROR, nothing blocked the model from
+                    # declaring the task done right past them. Live testing showed both:
+                    # once an edit left a real undefined-name bug, and once an under-scoped
+                    # edit left the old function tail dangling as dead code, and in both
+                    # cases the model saw the warning, ignored it, and confidently reported
+                    # success. All three problem types now share the same ground-truth flag
+                    # so the same completion/nudge guards catch any of them.
+                    _has_error = ("SYNTAX ERROR" in syntax_result
+                                  or "UNDEFINED NAMES" in syntax_result
+                                  or "UNREACHABLE CODE" in syntax_result)
+                    _syntax_error_file = written_path if _has_error else None
+                    _edit_blocked_pending_reread = written_path if _has_error else None
 
             err = result.startswith("[error") or result.startswith("[skipped")
             show_tool_result(name, result, ok=not err)
@@ -1301,11 +2089,22 @@ async def run(
                 "with no more tool calls.]"})
             break
         if _consecutive_failures in (4, 6):
+            # Regression: this nudge just said "try something genuinely
+            # different" with no concrete suggestion — the model kept
+            # retrying variations of the SAME failing approach because
+            # nothing pointed it at an actual alternative, even though
+            # search_web/search_github already exist precisely for "I don't
+            # know how to solve this." Name them explicitly once stuck is
+            # confirmed (not on every call — see search_web's own "max 2
+            # searches per sub-task" cap in the system prompt).
             conversation.append({"role": "user", "content":
                 "[System: several tool calls in a row have failed or been skipped. "
-                "Stop repeating the same approach — it is not working. Either try something "
-                "genuinely different (re-read the file fresh with sed first), or if the main "
-                "task is already done, stop calling tools and summarise now.]"})
+                "Stop repeating the same approach — it is not working. Try search_web "
+                "(the exact error message, or the library/API/algorithm involved) or "
+                "search_github (an existing implementation of what you're trying to do) "
+                "to find how this is normally solved, then apply what you find — or, if "
+                "you already tried searching and the task is actually done, stop calling "
+                "tools and summarise now.]"})
 
         # ── "already done" hard stop ────────────────────────────────────────
         # Regression: once the real edit already succeeded, the model can
@@ -1315,7 +2114,18 @@ async def run(
         # consecutive-failure guard above (successful sed/cat/grep calls
         # reset that counter even though no real progress is happening).
         # Cap how long the model can keep "verifying" after a real success.
-        if _any_edit_success:
+        # Second regression, found live: _any_edit_success only means an
+        # edit_file/write_file call didn't error at the tool level — it says
+        # nothing about whether that edit left the file WORKING. A ticket
+        # whose first edit immediately triggered UNDEFINED NAMES still set
+        # this flag, so this countdown kept ticking through the nudge/retry
+        # cycle and forced an early "stop and summarize" cutoff while the
+        # file was still genuinely broken, before the model got a real chance
+        # to fix it. While _syntax_error_file is outstanding, this is not
+        # "done, just over-verifying" — hold the counter at 0 instead.
+        if _syntax_error_file:
+            _rounds_since_edit_success = 0
+        elif _any_edit_success:
             _rounds_since_edit_success += 1
             if _rounds_since_edit_success == 3:
                 conversation.append({"role": "user", "content":
@@ -1332,9 +2142,30 @@ async def run(
     # hit MAX_ROUNDS
     conversation.append({"role": "user", "content":
         "[System: max iterations reached. Summarise what you did and what remains.]"})
-    content, _ = await _stream_llm({
-        "model": model, "temperature": 0.3, "max_tokens": max_tokens,
-        "messages": [{"role": "system", "content": system}] + conversation,
-    })
+    try:
+        content, _, _ = await _stream_llm({
+            "model": model,
+            **_CHAT_SAMPLING,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "system", "content": system}] + conversation,
+        }, printer)
+    except (httpx.HTTPStatusError, httpx.TimeoutException, RuntimeError) as exc:
+        # Same graceful-fallback reasoning as the main loop's _stream_llm
+        # call — see the comment there.
+        console.print(f"  [bold red]model backend unrecoverable this turn[/] "
+                      f"— {type(exc).__name__}: {exc}")
+        summary = (
+            f"⚠️ **The LM Studio backend kept crashing and reload attempts were "
+            f"exhausted ({type(exc).__name__}: {exc}).**\n\n"
+        )
+        if _any_edit_success:
+            summary += (
+                "Some files were successfully written before this happened — "
+                "check `git status`/`git diff` to see what's there, then try again "
+                "to continue from where this left off."
+            )
+        else:
+            summary += "Some exploration happened but no files were changed yet — safe to just retry."
+        return _finalize(summary)
     conversation.append({"role": "assistant", "content": content or ""})
     return _finalize(content)

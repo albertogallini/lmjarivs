@@ -35,7 +35,7 @@ import pytest
 sys.path.insert(0, ".")
 from cli.agent import run as agent_run
 
-MODEL     = "qwen2.5-coder-7b-instruct"
+MODEL     = "qwen/qwen3.5-9b"
 ROUNDS    = 14
 TOKENS    = 4096
 BUDGET    = 24000
@@ -134,7 +134,7 @@ _INPUTS_1 = [
 ]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_01_extract_duplicated_validation(tmp_path):
     ns_orig = _exec(_SRC_1)
 
@@ -200,7 +200,7 @@ def calculate_shipping(weight_kg, distance_km):
 _INPUTS_2 = [(2.0, 10.0), (5.0, 0.0), (12.0, 300.0), (50.0, 5000.0), (0.0, 0.0)]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_02_magic_numbers_to_constants(tmp_path):
     ns_orig = _exec(_SRC_2)
     ref = [ns_orig["calculate_shipping"](w, d) for w, d in _INPUTS_2]
@@ -271,7 +271,7 @@ _INPUTS_3 = [
 ]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_03_flatten_nesting(tmp_path):
     ns_orig = _exec(_SRC_3)
     ref = [ns_orig["classify_risk"](s, a, h) for s, a, h in _INPUTS_3]
@@ -319,7 +319,7 @@ _INPUTS_4 = [
 ]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_04_loops_to_idioms(tmp_path):
     ns_orig = _exec(_SRC_4)
     ref = [ns_orig["summarize"](xs) for xs in _INPUTS_4]
@@ -367,7 +367,7 @@ _INPUTS_5 = [
 ]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_05_split_god_function(tmp_path):
     ns_orig = _exec(_SRC_5)
     ref = [ns_orig["handle_request"](r) for r in _INPUTS_5]
@@ -422,7 +422,7 @@ _INPUTS_6 = [
 ]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_06_simplify_boolean_logic(tmp_path):
     ns_orig = _exec(_SRC_6)
     ref = [ns_orig["is_eligible"](a, h, b) for a, h, b in _INPUTS_6]
@@ -466,7 +466,7 @@ def get_discount(customer_type):
 _INPUTS_7 = ["gold", "silver", "bronze", "new", "platinum", ""]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_07_elif_chain_to_dict_dispatch(tmp_path):
     ns_orig = _exec(_SRC_7)
     ref = [ns_orig["get_discount"](c) for c in _INPUTS_7]
@@ -503,7 +503,7 @@ def build_csv_row(fields):
 _INPUTS_8 = [[], ["a"], ["a", "b", "c"], [1, 2, 3], ["x", 1, 2.5]]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_08_string_concat_to_join(tmp_path):
     ns_orig = _exec(_SRC_8)
     ref = [ns_orig["build_csv_row"](f) for f in _INPUTS_8]
@@ -542,7 +542,7 @@ def get_status(is_active):
 _INPUTS_9 = [True, False]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_09_remove_dead_code(tmp_path):
     ns_orig = _exec(_SRC_9)
     ref = [ns_orig["get_status"](b) for b in _INPUTS_9]
@@ -585,7 +585,7 @@ def apply_20_percent_discount(price):
 _INPUTS_10 = [0.0, 10.0, 99.99, -5.0]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_10_consolidate_near_duplicate_functions(tmp_path):
     ns_orig = _exec(_SRC_10)
 
@@ -641,7 +641,7 @@ def count_words(words):
 _INPUTS_11 = [[], ["a"], ["a", "b", "a", "c", "b", "a"], ["x", "x", "x"]]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_11_manual_counting_to_counter(tmp_path):
     ns_orig = _exec(_SRC_11)
     ref = [dict(ns_orig["count_words"](w)) for w in _INPUTS_11]
@@ -679,7 +679,7 @@ def get_config_value(config, key):
 _INPUTS_12 = [({"a": 1}, "a"), ({"a": 1}, "b"), ({}, "x"), ({"a": None}, "a")]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_12_membership_check_to_dict_get(tmp_path):
     ns_orig = _exec(_SRC_12)
     ref = [ns_orig["get_config_value"](c, k) for c, k in _INPUTS_12]
@@ -721,7 +721,7 @@ def describe(x):
 _INPUTS_13 = [5, "hello", [1, 2, 3], 3.14, None]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_13_type_chain_to_dispatch(tmp_path):
     ns_orig = _exec(_SRC_13)
     ref = [ns_orig["describe"](x) for x in _INPUTS_13]
@@ -770,7 +770,7 @@ def parse_float_safe(s):
 _INPUTS_14 = ["42", "3.14", "abc", None, "", "  7  "]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_14_duplicated_try_except_to_helper(tmp_path):
     ns_orig = _exec(_SRC_14)
 
@@ -812,7 +812,7 @@ def add_item(item, bucket=[]):
 '''
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_15_mutable_default_argument_bug(tmp_path):
     # Confirm the fixture actually has the classic bug before testing the fix.
     ns_orig = _exec(_SRC_15)
@@ -873,7 +873,7 @@ def get_uppercase_long_names(names):
 _INPUTS_16 = [[], ["ann", "bob"], ["alice", "eve", "carol"], ["a", "bb", "ccc", "dddd"]]
 
 
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_refactor_16_filter_transform_to_comprehension(tmp_path):
     ns_orig = _exec(_SRC_16)
     ref = [ns_orig["get_uppercase_long_names"](n) for n in _INPUTS_16]

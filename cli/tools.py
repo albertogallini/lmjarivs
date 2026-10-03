@@ -2,7 +2,7 @@
 Coding-agent tool implementations: file I/O, shell, grep, web search.
 """
 from __future__ import annotations
-import json, os, re, subprocess, threading
+import json, os, re, subprocess, sys, threading
 from pathlib import Path
 
 MAX_FILE_READ  = 12000   # chars
@@ -144,6 +144,111 @@ def _try_match(content: str, old_string: str, new_string: str, replace_all: bool
     return (new_content, len(matches), " [note: matched via whitespace-flexible fallback, not byte-exact]")
 
 
+def _compute_edit(path: str, old_string: str, new_string: str, root: Path,
+                   replace_all: bool = False):
+    """
+    Pure computation shared by edit_file and preview_edit: resolves the
+    target file, runs the full matching cascade (exact → whitespace-flexible
+    → over-escaped → grep-line-number-stripped), and returns either an error
+    string (identical to what edit_file returns on failure) or a tuple
+    (full_path, old_content, new_content, message) on success — WITHOUT
+    writing anything to disk. Kept separate so the interactive confirmation
+    gate can show the real diff before a write happens, using the exact same
+    matching logic edit_file itself uses (no risk of preview/apply drifting
+    apart into two slightly different implementations).
+    """
+    if not path:
+        return "[error: no path given to edit_file — you must pass the exact file path, e.g. path='functions_aggregation.py']"
+    full = _safe_path(path, root)
+    if full.is_dir():
+        return f"[error: {path} is a directory, not a file]"
+    if not full.exists():
+        return f"[error: {path} does not exist — use write_file to create a new file]"
+    content = full.read_text()
+
+    if old_string == "":
+        return "[error: old_string must not be empty]"
+    if old_string == new_string:
+        return (
+            "[error: old_string and new_string are IDENTICAL — no write happened. "
+            "This means you are patching from a code block you wrote earlier in this "
+            "conversation instead of the file's real current content, so 'old' and 'new' "
+            "ended up the same. Fix: run `sed -n 'START,ENDp' " + path + "` RIGHT NOW to see "
+            "the actual current text, set old_string to that exact output, and set new_string "
+            "to your real fix — the two must differ. Do not reuse a block from earlier in the "
+            "conversation as old_string; it is not guaranteed to match the file on disk.]"
+        )
+
+    outcome = _try_match(content, old_string, new_string, replace_all)
+
+    # Last-resort fallback: the model may have double-escaped newlines/
+    # tabs/quotes when building the JSON argument. Only try this if the
+    # strings actually look over-escaped, and only as a fallback — never
+    # prefer it over a clean exact/whitespace-flexible match.
+    if outcome == "not_found" and re.search(r"\\[nt\"']", old_string):
+        unescaped_old = _unescape_overescaped(old_string)
+        unescaped_new = _unescape_overescaped(new_string)
+        if unescaped_old != old_string:
+            retry = _try_match(content, unescaped_old, unescaped_new, replace_all)
+            if retry != "not_found" and not (isinstance(retry, str) and retry.startswith("not_unique")):
+                outcome = retry
+                if isinstance(outcome, tuple):
+                    outcome = (outcome[0], outcome[1],
+                               outcome[2] + " [note: old_string/new_string were over-escaped (literal \\n/\\t) — auto-corrected]")
+
+    # Another last-resort fallback: old_string/new_string still carry
+    # `grep -n`-style "N:" line-number prefixes copy-pasted verbatim
+    # from a numbered read instead of the raw file content.
+    if outcome == "not_found" and _GREP_N_PREFIX_RE.search(old_string):
+        stripped_old = _strip_grep_line_numbers(old_string)
+        stripped_new = _strip_grep_line_numbers(new_string)
+        if stripped_old != old_string:
+            retry = _try_match(content, stripped_old, stripped_new, replace_all)
+            if retry != "not_found" and not (isinstance(retry, str) and retry.startswith("not_unique")):
+                outcome = retry
+                if isinstance(outcome, tuple):
+                    outcome = (outcome[0], outcome[1],
+                               outcome[2] + " [note: old_string/new_string had grep -n line-number "
+                               "prefixes ('N:') — auto-stripped]")
+
+    if outcome == "not_found":
+        return (f"[error: old_string not found in {path} — no write happened, nothing was changed. "
+                 f"Every non-whitespace character must match the file's current content exactly "
+                 f"(indentation/whitespace differences are tolerated, but not identifiers/operators/text). "
+                 f"The content is almost certainly already visible earlier in this conversation from your "
+                 f"last sed read — do NOT re-read the file again. Instead, scroll back to that output, "
+                 f"copy old_string from it character-for-character, and call edit_file again immediately. "
+                 f"Only re-read with sed if you are certain you have never seen these exact lines before.]")
+    if isinstance(outcome, str) and outcome.startswith("not_unique"):
+        n = outcome.split(":", 1)[1]
+        return (f"[error: old_string is not unique in {path} — it matches {n} times. "
+                 f"Include more surrounding context to make it unique, or pass replace_all=true "
+                 f"if all {n} occurrences should change.]")
+
+    new_content, count, fuzzy_note = outcome
+    old_lines = old_string.count("\n") + 1
+    new_lines = new_string.count("\n") + 1
+    n = count if replace_all else 1
+    message = (f"[edited: {path} — replaced {n} occurrence(s), "
+               f"{old_lines} line(s) → {new_lines} line(s) each]{fuzzy_note}")
+    return full, content, new_content, message
+
+
+def preview_edit(path: str, old_string: str, new_string: str, root: Path,
+                  replace_all: bool = False):
+    """
+    Non-mutating preview: returns (old_content, new_content) if the edit
+    would succeed, or the error string it would fail with — never writes.
+    Used by the interactive confirmation gate to show a real diff before
+    the user approves.
+    """
+    result = _compute_edit(path, old_string, new_string, root, replace_all)
+    if isinstance(result, str):
+        return result
+    _full, old_content, new_content, _message = result
+    return old_content, new_content
+
+
 def edit_file(path: str, old_string: str, new_string: str, root: Path,
               replace_all: bool = False) -> str:
     """
@@ -157,82 +262,12 @@ def edit_file(path: str, old_string: str, new_string: str, root: Path,
     multi-line code inside a JSON argument.
     """
     try:
-        if not path:
-            return "[error: no path given to edit_file — you must pass the exact file path, e.g. path='functions_aggregation.py']"
-        full = _safe_path(path, root)
-        if full.is_dir():
-            return f"[error: {path} is a directory, not a file]"
-        if not full.exists():
-            return f"[error: {path} does not exist — use write_file to create a new file]"
-        content = full.read_text()
-
-        if old_string == "":
-            return "[error: old_string must not be empty]"
-        if old_string == new_string:
-            return (
-                "[error: old_string and new_string are IDENTICAL — no write happened. "
-                "This means you are patching from a code block you wrote earlier in this "
-                "conversation instead of the file's real current content, so 'old' and 'new' "
-                "ended up the same. Fix: run `sed -n 'START,ENDp' " + path + "` RIGHT NOW to see "
-                "the actual current text, set old_string to that exact output, and set new_string "
-                "to your real fix — the two must differ. Do not reuse a block from earlier in the "
-                "conversation as old_string; it is not guaranteed to match the file on disk.]"
-            )
-
-        outcome = _try_match(content, old_string, new_string, replace_all)
-
-        # Last-resort fallback: the model may have double-escaped newlines/
-        # tabs/quotes when building the JSON argument. Only try this if the
-        # strings actually look over-escaped, and only as a fallback — never
-        # prefer it over a clean exact/whitespace-flexible match.
-        if outcome == "not_found" and re.search(r"\\[nt\"']", old_string):
-            unescaped_old = _unescape_overescaped(old_string)
-            unescaped_new = _unescape_overescaped(new_string)
-            if unescaped_old != old_string:
-                retry = _try_match(content, unescaped_old, unescaped_new, replace_all)
-                if retry != "not_found" and not (isinstance(retry, str) and retry.startswith("not_unique")):
-                    outcome = retry
-                    if isinstance(outcome, tuple):
-                        outcome = (outcome[0], outcome[1],
-                                   outcome[2] + " [note: old_string/new_string were over-escaped (literal \\n/\\t) — auto-corrected]")
-
-        # Another last-resort fallback: old_string/new_string still carry
-        # `grep -n`-style "N:" line-number prefixes copy-pasted verbatim
-        # from a numbered read instead of the raw file content.
-        if outcome == "not_found" and _GREP_N_PREFIX_RE.search(old_string):
-            stripped_old = _strip_grep_line_numbers(old_string)
-            stripped_new = _strip_grep_line_numbers(new_string)
-            if stripped_old != old_string:
-                retry = _try_match(content, stripped_old, stripped_new, replace_all)
-                if retry != "not_found" and not (isinstance(retry, str) and retry.startswith("not_unique")):
-                    outcome = retry
-                    if isinstance(outcome, tuple):
-                        outcome = (outcome[0], outcome[1],
-                                   outcome[2] + " [note: old_string/new_string had grep -n line-number "
-                                   "prefixes ('N:') — auto-stripped]")
-
-        if outcome == "not_found":
-            return (f"[error: old_string not found in {path} — no write happened, nothing was changed. "
-                     f"Every non-whitespace character must match the file's current content exactly "
-                     f"(indentation/whitespace differences are tolerated, but not identifiers/operators/text). "
-                     f"The content is almost certainly already visible earlier in this conversation from your "
-                     f"last sed read — do NOT re-read the file again. Instead, scroll back to that output, "
-                     f"copy old_string from it character-for-character, and call edit_file again immediately. "
-                     f"Only re-read with sed if you are certain you have never seen these exact lines before.]")
-        if isinstance(outcome, str) and outcome.startswith("not_unique"):
-            n = outcome.split(":", 1)[1]
-            return (f"[error: old_string is not unique in {path} — it matches {n} times. "
-                     f"Include more surrounding context to make it unique, or pass replace_all=true "
-                     f"if all {n} occurrences should change.]")
-
-        new_content, count, fuzzy_note = outcome
+        result = _compute_edit(path, old_string, new_string, root, replace_all)
+        if isinstance(result, str):
+            return result
+        full, _old_content, new_content, message = result
         full.write_text(new_content)
-
-        old_lines = old_string.count("\n") + 1
-        new_lines = new_string.count("\n") + 1
-        n = count if replace_all else 1
-        return (f"[edited: {path} — replaced {n} occurrence(s), "
-                f"{old_lines} line(s) → {new_lines} line(s) each]{fuzzy_note}")
+        return message
     except (OSError, ValueError) as e:
         return f"[error editing {path}: {e}]"
 
@@ -314,9 +349,12 @@ _SEARCH_SERVER_CMD = [
     "/Users/albertogallini/jarvis/mcp_google_server.py",
 ]
 
-class _SearchClient:
-    """Minimal JSON-RPC stdio client for the search MCP server."""
-    def __init__(self):
+class _MCPStdioClient:
+    """Minimal JSON-RPC stdio client for a single-tool MCP server, shared by
+    every stdio-based MCP integration in the CLI agent (web search, GitHub
+    search, ...) so each new one doesn't reimplement the same handshake."""
+    def __init__(self, server_cmd: list[str]):
+        self._server_cmd = server_cmd
         self._proc = None
         self._lock = threading.Lock()
         self._id   = 0
@@ -325,7 +363,7 @@ class _SearchClient:
         if self._proc and self._proc.poll() is None:
             return
         self._proc = subprocess.Popen(
-            _SEARCH_SERVER_CMD,
+            self._server_cmd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         self._send({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
@@ -341,23 +379,33 @@ class _SearchClient:
         self._proc.stdin.flush()
         return json.loads(self._proc.stdout.readline())
 
-    def search(self, query: str) -> str:
+    def call_tool(self, tool_name: str, arguments: dict) -> str:
         with self._lock:
             try:
                 self._ensure_started()
                 self._id += 1
                 resp = self._send({"jsonrpc":"2.0","id":self._id,
                                    "method":"tools/call",
-                                   "params":{"name":"cerca_su_google","arguments":{"query":query}}})
+                                   "params":{"name":tool_name,"arguments":arguments}})
                 content = resp.get("result",{}).get("content",[])
                 return content[0].get("text","[no results]") if content else "[no results]"
             except Exception as e:
                 return f"[search error: {e}]"
 
-_search_client = _SearchClient()
+_search_client = _MCPStdioClient(_SEARCH_SERVER_CMD)
 
 def search_web(query: str) -> str:
-    return _search_client.search(query)
+    return _search_client.call_tool("cerca_su_google", {"query": query})
+
+# ── GitHub search via in-repo MCP server ───────────────────────────────────────
+
+_GITHUB_SERVER_CMD = [sys.executable, str(Path(__file__).resolve().parent.parent / "mcp_github_server.py")]
+_github_client = _MCPStdioClient(_GITHUB_SERVER_CMD)
+
+def search_github(query: str, search_type: str = "repositories", num_results: int = 5) -> str:
+    return _github_client.call_tool("search_github", {
+        "query": query, "search_type": search_type, "num_results": num_results,
+    })
 
 # ── tool registry (OpenAI function format) ────────────────────────────────────
 
@@ -413,7 +461,7 @@ TOOLS = [
     },
     {
         "name": "run_command",
-        "description": "PRIMARY TOOL — use for ALL exploration: ls, cat, head, tail, grep, find, wc, git, pytest, python, etc. Prefer this over every other tool for reading files or searching.",
+        "description": "PRIMARY TOOL — use for ALL exploration and side effects: ls, cat, head, tail, grep, find, wc, git, curl, pytest, python, etc. Prefer this over every other tool for reading files or searching. See the system prompt's GIT/CURL section for safe usage.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -458,6 +506,19 @@ TOOLS = [
             "required": ["query"],
         },
     },
+    {
+        "name": "search_github",
+        "description": "Search GitHub for existing repositories or code that solve a problem. Use search_type='repositories' to find relevant projects/libraries, or 'code' to find actual source snippets.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query":       {"type": "string", "description": "GitHub search query, e.g. 'sieve of eratosthenes language:python'"},
+                "search_type": {"type": "string", "enum": ["repositories", "code"], "description": "Default 'repositories'"},
+                "num_results": {"type": "integer", "description": "Default 5, max 10"},
+            },
+            "required": ["query"],
+        },
+    },
 ]
 
 OPENAI_TOOLS = [{"type": "function", "function": t} for t in TOOLS]
@@ -480,4 +541,7 @@ def dispatch(name: str, args: dict, root: Path) -> str:
         return list_files(args.get("path","."), root, args.get("recursive", False))
     if name == "search_web":
         return search_web(args.get("query",""))
+    if name == "search_github":
+        return search_github(args.get("query",""), args.get("search_type","repositories"),
+                             args.get("num_results", 5))
     return f"[unknown tool: {name}]"

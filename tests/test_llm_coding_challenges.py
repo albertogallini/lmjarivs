@@ -31,7 +31,7 @@ from cli.agent import run as agent_run
 
 # ── model / config shared by every test ──────────────────────────────────────
 
-MODEL   = "qwen2.5-coder-7b-instruct"
+MODEL   = "qwen/qwen3.5-9b"
 ROUNDS  = 10
 TOKENS  = 4096
 BUDGET  = 24000

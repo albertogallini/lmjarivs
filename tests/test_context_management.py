@@ -167,17 +167,43 @@ class TestTrim:
         assert len(history) == original_len
 
     def test_trims_to_fit_budget(self):
+        # The anchor user message (index 1) and the last two messages are
+        # both protected, so there must be extra middle messages for _trim
+        # to actually have room to drop anything.
         big_content = "x" * 5000
         history = [
             {"role": "system", "content": "sys"},
-            {"role": "user", "content": big_content},   # this gets dropped
+            {"role": "user", "content": "original task"},   # anchor — must survive
+            {"role": "assistant", "content": big_content},  # this gets dropped
+            {"role": "tool", "content": big_content},        # this gets dropped
             {"role": "assistant", "content": "small"},
             {"role": "user", "content": "new question"},
         ]
         before = len(history)
         _trim(history, budget=200)
-        # trim must have removed at least the large user message
+        # trim must have removed at least one of the large middle messages,
+        # but never the anchor user message
         assert len(history) < before
+        assert history[1] == {"role": "user", "content": "original task"}
+
+    def test_never_drops_anchor_user_message(self):
+        """Regression: some chat templates require at least one user-role
+        message and error out ("No user query found in messages") if it's
+        missing — _trim must never remove history[1], the anchor task/digest
+        message, no matter how tight the budget."""
+        big = "x" * 5000
+        history = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": big},           # anchor — must survive even though it's huge
+            {"role": "assistant", "content": big},
+            {"role": "tool", "content": big},
+            {"role": "assistant", "content": "small"},
+            {"role": "user", "content": "new question"},
+        ]
+        _trim(history, budget=10)
+        assert any(m["role"] == "user" for m in history)
+        assert history[1]["role"] == "user"
+        assert history[1]["content"] == big
 
     def test_trim_cannot_shrink_below_last_exchange(self):
         """_trim never drops the final two messages (guards i < len-2)."""

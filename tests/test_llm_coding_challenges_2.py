@@ -25,7 +25,7 @@ import pandas as pd
 sys.path.insert(0, ".")
 from cli.agent import run as agent_run
 
-MODEL   = "qwen2.5-coder-7b-instruct"
+MODEL   = "qwen/qwen3.5-9b"
 ROUNDS  = 12
 TOKENS  = 4096
 BUDGET  = 24000
@@ -917,7 +917,7 @@ def test_61_no_new_file_on_fix(tmp_path):
 #  faithful to the real codebase.
 # ═══════════════════════════════════════════════════════════════════════════════
 @pytest.mark.integration
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(900)
 def test_62_functions_aggregation_optimize_in_place(tmp_path):
     src = textwrap.dedent("""\
         import pandas as pd

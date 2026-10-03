@@ -19,7 +19,7 @@ sys.path.insert(0, ".")
 import pytest
 from pathlib import Path
 
-from cli.tools import edit_file
+from cli.tools import edit_file, preview_edit
 
 
 @pytest.fixture
@@ -275,3 +275,37 @@ class TestGrepLineNumberFallback:
         result = edit_file("a.py", "x = 1", "x = 2", proj)
         assert "edited" in result
         assert "grep -n" not in result
+
+
+class TestPreviewEdit:
+    """preview_edit is the non-mutating counterpart edit_file shares its
+    matching logic with (via _compute_edit) — used by the interactive
+    confirmation gate to show a real diff before anything is written."""
+
+    def test_successful_match_returns_old_and_new_without_writing(self, proj):
+        f = _write(proj, "a.py", "x = 1\n")
+        before = f.read_text()
+        result = preview_edit("a.py", "x = 1", "x = 2", proj)
+        assert result != "not_found"
+        old_content, new_content = result
+        assert old_content == before
+        assert "x = 2" in new_content
+        # nothing was actually written to disk
+        assert f.read_text() == before
+
+    def test_failure_returns_same_error_as_edit_file(self, proj):
+        f = _write(proj, "a.py", "x = 1\n")
+        preview_result = preview_edit("a.py", "y = 99", "y = 100", proj)
+        edit_result = edit_file("a.py", "y = 99", "y = 100", proj)
+        assert isinstance(preview_result, str)
+        assert "not found" in preview_result
+        assert preview_result == edit_result
+
+    def test_preview_then_apply_produces_identical_content(self, proj):
+        """The confirmation gate previews, then (on approval) calls the real
+        edit_file — both must compute the exact same new content."""
+        f = _write(proj, "a.py", "def f():\n    return 1\n")
+        old_content, new_content = preview_edit(
+            "a.py", "return 1", "return 2", proj)
+        edit_file("a.py", "return 1", "return 2", proj)
+        assert f.read_text() == new_content

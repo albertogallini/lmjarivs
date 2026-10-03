@@ -7,24 +7,19 @@ from __future__ import annotations
 import argparse, asyncio, os, re, textwrap
 from pathlib import Path
 
-import time as _time
-
-from prompt_toolkit import PromptSession, Application
+from prompt_toolkit import PromptSession
+from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.styles import Style
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import Completer, Completion, WordCompleter
-from prompt_toolkit.layout import Layout
-from prompt_toolkit.layout.containers import Window, HSplit
-from prompt_toolkit.layout.controls import FormattedTextControl, DummyControl
 from prompt_toolkit.patch_stdout import patch_stdout as pt_patch_stdout
 
 from .ui import (console, print_banner, print_startup, print_help,
-                 show_diff,
-                 run_stats_start, run_stats_stop,
-                 run_stats_tick_tool, run_stats_tool_count)
+                 show_diff, run_stats_start, run_stats_stop, emergency_reset_live)
+from .tools import preview_edit
 
 # ── prompt_toolkit style & bindings ──────────────────────────────────────────
 
@@ -36,7 +31,7 @@ PT_STYLE = Style.from_dict({
 
 SLASH_COMMANDS = [
     "/help", "/context", "/clear", "/reset",
-    "/model", "/tokens", "/rounds", "/copy",
+    "/model", "/tokens", "/rounds", "/copy", "/auto",
     "/exit", "/quit",
 ]
 
@@ -92,8 +87,13 @@ def _pct_html(pct: int) -> str:
     return f"<ansigreen><b>{pct}%</b></ansigreen>"
 
 
+def _auto_html(auto_accept: bool) -> str:
+    return ("<ansibrightgreen><b>⏵⏵ auto-accept</b></ansibrightgreen>" if auto_accept
+            else "<i>/auto</i> to auto-accept edits")
+
+
 def _toolbar(model: str, rounds: int, tokens: int,
-             ctx_chars: int, ctx_budget: int) -> HTML:
+             ctx_chars: int, ctx_budget: int, auto_accept: bool = False) -> HTML:
     ctx_tok    = ctx_chars // 4
     budget_tok = ctx_budget // 4
     pct        = int(ctx_tok / budget_tok * 100) if budget_tok else 0
@@ -101,25 +101,8 @@ def _toolbar(model: str, rounds: int, tokens: int,
         f" model: <b>{model}</b>  │  rounds: <b>{rounds}</b>  "
         f"│  max_out: <b>{tokens}</b>  │  "
         f"ctx: <b>{ctx_tok:,}</b>/<b>{budget_tok:,}</b> tok  {_pct_html(pct)}  │  "
+        f"{_auto_html(auto_accept)}  │  "
         f"<i>Alt+Enter</i> newline  │  <i>Ctrl-C</i> interrupt  │  <i>/help</i> commands "
-    )
-
-
-def _toolbar_running(model: str, rounds: int, tokens: int,
-                     ctx_chars: int, ctx_budget: int,
-                     elapsed: int, tools: int) -> HTML:
-    ctx_tok    = ctx_chars // 4
-    budget_tok = ctx_budget // 4
-    pct        = int(ctx_tok / budget_tok * 100) if budget_tok else 0
-    m, s = divmod(elapsed, 60)
-    t = f"{m}m {s}s" if m else f"{s}s"
-    return HTML(
-        f" model: <b>{model}</b>  │  rounds: <b>{rounds}</b>  "
-        f"│  max_out: <b>{tokens}</b>  │  "
-        f"ctx: <b>{ctx_tok:,}</b>/<b>{budget_tok:,}</b> tok  {_pct_html(pct)}  │  "
-        f"<ansibrightcyan><b>⏱ {t}</b></ansibrightcyan>  │  "
-        f"<ansibrightblue><b>🔧 {tools}</b></ansibrightblue> tools  │  "
-        f"<i>Ctrl-C</i> interrupt"
     )
 
 
@@ -160,6 +143,72 @@ def _cache_set(full: Path, block: str) -> None:
         pass
 
 
+# ── interactive edit confirmation ─────────────────────────────────────────────
+
+class EditGate:
+    """
+    Per-session confirmation gate for edit_file/write_file, wired into
+    coding_agent.run() as confirm_edit. Shows a real diff (edit_file) or a
+    content preview (write_file on a new file) before anything is written,
+    mirroring Claude Code's default "ask before editing" behavior — jarvis-
+    code previously applied every edit immediately with no review step at
+    all. auto_accept starts False and flips permanently on for the rest of
+    the session either via /auto or by answering "a" at a prompt.
+    """
+
+    def __init__(self):
+        self.auto_accept = False
+
+    async def __call__(self, name: str, args: dict, root: Path) -> bool:
+        if self.auto_accept:
+            return True
+
+        path = args.get("path", "")
+
+        def _ask() -> bool:
+            if name == "edit_file":
+                preview = preview_edit(
+                    path, args.get("old_string", ""), args.get("new_string", ""),
+                    root, args.get("replace_all", False),
+                )
+                if isinstance(preview, str):
+                    # Would fail anyway (e.g. old_string not found) — let it
+                    # through so the model sees the real tool error and can
+                    # correct itself, instead of a confirmation prompt for a
+                    # change that was never going to apply.
+                    return True
+                old_content, new_content = preview
+                console.print()
+                show_diff(path, old_content, new_content)
+            else:  # write_file
+                content = args.get("content", "")
+                lines = content.splitlines()
+                console.print(f"\n[warn]New file:[/] {path}  [dim]({len(content):,} chars)[/]")
+                preview_lines = lines[:20]
+                if preview_lines:
+                    from rich.syntax import Syntax
+                    console.print(Syntax("\n".join(preview_lines), "python",
+                                          theme="monokai", line_numbers=False))
+                if len(lines) > 20:
+                    console.print(f"  [dim]… ({len(lines) - 20} more lines)[/]")
+
+            console.print()
+            answer = console.input(
+                f"  [warn]Apply this change to {path}?[/] "
+                "[dim]y = yes / n = no / a = always this session (default: y) ›[/] "
+            ).strip().lower()
+            if answer in ("a", "always"):
+                self.auto_accept = True
+                console.print("  [green]auto-accept enabled for the rest of this session[/]")
+                return True
+            declined = answer in ("n", "no")
+            if declined:
+                console.print("  [yellow]declined — telling the model[/]")
+            return not declined
+
+        return await run_in_terminal(_ask, in_executor=True)
+
+
 # ── pre-flight capability check ───────────────────────────────────────────────
 
 def _warn_if_risky(task: str, root: Path, file_list: list[str], model: str) -> None:
@@ -195,6 +244,54 @@ def _warn_if_risky(task: str, root: Path, file_list: list[str], model: str) -> N
     warning = coding_agent.assess_task_risk(task, model, target_lines, mentioned_fn_count)
     if warning:
         console.print(f"[warn]⚠ {warning}[/]\n")
+
+
+def _resolve_single_mention_file(task: str, root: Path, file_list: list[str]) -> str | None:
+    """Resolve the first @mention in task to a file path — same candidate
+    matching as _expand_at_mentions. Returns None if there's no mention or
+    no match."""
+    for mention in _MENTION_RE.findall(task):
+        candidates = [f for f in file_list if f == mention]
+        if not candidates:
+            candidates = [f for f in file_list if f.endswith("/" + mention)]
+        if not candidates:
+            candidates = [f for f in file_list if mention.lower() in f.lower()]
+        if candidates:
+            return candidates[0]
+    return None
+
+
+async def _maybe_orchestrate(
+    task: str, root: Path, file_list: list[str], codebase_ctx: str, language: str, config: dict,
+) -> str | None:
+    """
+    Auto-route open-ended "find issues and fix them" tasks through the
+    discover-then-execute pipeline (cli.orchestrator) instead of a single
+    monolithic agent call. This exact task shape — open-ended discovery
+    conflated with execution in one agent turn — was tonight's single
+    worst-performing pattern (fabricated plans, phantom files, false success
+    declarations). Only activates when a target file is explicitly named via
+    @mention; otherwise returns None and the caller falls back to the normal
+    single-agent path unchanged.
+    """
+    from . import agent as coding_agent
+
+    if not coding_agent._DISCOVERY_TASK_RE.search(task):
+        return None
+    filename = _resolve_single_mention_file(task, root, file_list)
+    if not filename:
+        return None
+
+    from . import orchestrator
+    console.print(
+        "\n[bold cyan]▶ open-ended task detected — routing through discovery + scoped execution[/]\n"
+    )
+    _, summary = await orchestrator.orchestrate(
+        filename, root, codebase_ctx, language,
+        model=config["model"], max_tokens=config["max_tokens"],
+        max_rounds=config["max_rounds"], context_budget=config["context_budget"],
+    )
+    return summary
 
 
 # ── @mention expansion ───────────────────────────────────────────────────────
@@ -329,22 +426,40 @@ async def repl(args: argparse.Namespace, task_override: str | None):
     )
     conversation: list[dict] = []
     last_response: str = ""
+    edit_gate = EditGate()
+    if args.yes:
+        edit_gate.auto_accept = True
 
     # ── one-shot mode ─────────────────────────────────────────────────────────
     if task_override:
         try:
             _warn_if_risky(task_override, root, file_list, config["model"])
-            task_expanded = await _expand_at_mentions(
-                task_override, root, file_list,
-                args.context, config["model"], config["max_tokens"],
-            )
-            last_response = await coding_agent.run(
-                task_expanded, codebase_ctx, root, language, conversation, **config)
-            # last_response was already live-streamed (as Markdown) by
-            # StreamPrinter inside coding_agent.run() — printing it again
-            # here would just duplicate the whole answer.
+            orchestrated = await _maybe_orchestrate(
+                task_override, root, file_list, codebase_ctx, language, config)
+            if orchestrated is not None:
+                last_response = orchestrated
+                console.print(f"\n[ai.label]Jarvis[/] (orchestration summary)\n{orchestrated}\n")
+            else:
+                task_expanded = await _expand_at_mentions(
+                    task_override, root, file_list,
+                    args.context, config["model"], config["max_tokens"],
+                )
+                last_response = await coding_agent.run(
+                    task_expanded, codebase_ctx, root, language, conversation,
+                    confirm_edit=edit_gate, **config)
+                # last_response was already live-streamed (as Markdown) by
+                # StreamPrinter inside coding_agent.run() — printing it again
+                # here would just duplicate the whole answer.
         except asyncio.CancelledError:
             console.print("\n[bold yellow]interrupted[/]")
+        except Exception as e:
+            # Regression: an exhausted-retry-budget backend error (e.g.
+            # repeated LM Studio 500/400s after a failed reload) used to
+            # propagate all the way up and crash the whole process with a
+            # raw traceback instead of just failing this one task.
+            console.print(f"\n[bold red]⚠ agent error:[/] {type(e).__name__}: {e}")
+        finally:
+            emergency_reset_live()
         return
 
     # ── interactive REPL ──────────────────────────────────────────────────────
@@ -360,7 +475,7 @@ async def repl(args: argparse.Namespace, task_override: str | None):
         bottom_toolbar=lambda: _toolbar(
             config["model"], config["max_rounds"], config["max_tokens"],
             sum(len(str(m.get("content") or "")) for m in conversation),
-            args.context,
+            args.context, edit_gate.auto_accept,
         ),
         mouse_support=False,
     )
@@ -371,12 +486,17 @@ async def repl(args: argparse.Namespace, task_override: str | None):
         nonlocal last_response, _task
 
         _warn_if_risky(text, root, file_list, config["model"])
+
+        orchestrated = await _maybe_orchestrate(text, root, file_list, codebase_ctx, language, config)
+        if orchestrated is not None:
+            last_response = orchestrated
+            console.print(f"\n[ai.label]Jarvis[/] (orchestration summary)\n{orchestrated}\n")
+            return
+
         text = await _expand_at_mentions(
             text, root, file_list,
             args.context, config["model"], config["max_tokens"],
         )
-
-        start_ts = _time.time()
 
         def _ctx() -> int:
             return sum(len(str(m.get("content") or "")) for m in conversation)
@@ -389,75 +509,57 @@ async def repl(args: argparse.Namespace, task_override: str | None):
             ctx_budget=args.context,
         )
 
-        def _make_toolbar():
-            elapsed = int(_time.time() - start_ts)
-            return _toolbar_running(
-                config["model"], config["max_rounds"], config["max_tokens"],
-                _ctx(), args.context, elapsed, run_stats_tool_count(),
-            )
-
-        # Minimal pt Application — toolbar baked into Layout (Application has no bottom_toolbar param)
-        status_app = Application(
-            layout=Layout(
-                HSplit([
-                    Window(height=0, content=DummyControl()),
-                    Window(height=1,
-                           content=FormattedTextControl(_make_toolbar),
-                           style='class:bottom-toolbar'),
-                ])
-            ),
-            full_screen=False,
-            style=PT_STYLE,
-            mouse_support=False,
-        )
-
-        # Ctrl-C inside the status app → cancel agent task
-        _cancel_kb = KeyBindings()
-        @_cancel_kb.add('c-c')
-        def _on_ctrlc(event):
-            if _task and not _task.done():
-                _task.cancel()
-        status_app.key_bindings = _cancel_kb
-
-        async def _refresh_toolbar():
-            while not status_app.is_done:
-                status_app.invalidate()
-                await asyncio.sleep(0.5)
-
-        async def _run_agent():
-            nonlocal last_response, _task
-            try:
-                with pt_patch_stdout(raw=True):
-                    _task = asyncio.ensure_future(
-                        coding_agent.run(text, codebase_ctx, root, language,
-                                         conversation, **config)
-                    )
+        # Regression: a separate prompt_toolkit Application used to run here
+        # concurrently with coding_agent.run()'s own Rich Live streaming
+        # view, just to show a live "elapsed/tools" toolbar — two libraries
+        # both doing raw terminal cursor control corrupted each other's
+        # output (observed live: streamed text overlapping and overwriting
+        # the toolbar). The status footer now lives inside the agent's own
+        # Live/Group (see StreamPrinter/_status_footer in cli/ui.py), so
+        # there is only ever one system controlling the terminal here.
+        # Ctrl-C during agent execution works the same way it does at the
+        # main prompt below: no prompt_toolkit Application is running to
+        # intercept it, so the OS delivers a normal KeyboardInterrupt.
+        try:
+            with pt_patch_stdout(raw=True):
+                _task = asyncio.ensure_future(
+                    coding_agent.run(text, codebase_ctx, root, language,
+                                     conversation, confirm_edit=edit_gate, **config)
+                )
+                try:
                     last_response = await _task
                     # already live-streamed as Markdown — don't print again
-            except asyncio.CancelledError:
-                console.print("\n[bold yellow]⚡ interrupted[/]\n")
-            finally:
-                _task = None
-                run_stats_stop()
-                status_app.exit()
-
-        agent_task   = asyncio.ensure_future(_run_agent())
-        refresh_task = asyncio.ensure_future(_refresh_toolbar())
-
-        try:
-            await status_app.run_async()
+                except KeyboardInterrupt:
+                    _task.cancel()
+                    try:
+                        await _task
+                    except asyncio.CancelledError:
+                        pass
+                    console.print("\n[bold yellow]⚡ interrupted[/]\n")
+                except Exception as e:
+                    # Regression: an exhausted-retry-budget backend error
+                    # (e.g. repeated LM Studio 500/400s after a failed
+                    # reload) used to propagate uncaught all the way up and
+                    # crash the whole process with a raw traceback, instead
+                    # of just failing this one task and returning to the
+                    # prompt like any other error should.
+                    console.print(f"\n[bold red]⚠ agent error:[/] {type(e).__name__}: {e}\n")
+        except asyncio.CancelledError:
+            console.print("\n[bold yellow]⚡ interrupted[/]\n")
         finally:
-            agent_task.cancel()
-            refresh_task.cancel()
-            for t in (agent_task, refresh_task):
-                try:
-                    await t
-                except (asyncio.CancelledError, Exception):
-                    pass
+            _task = None
+            run_stats_stop()
+            # Regression: Ctrl-C or an uncaught exception mid-generation
+            # skips every normal return path inside coding_agent.run(), so
+            # its Rich Live view never gets closed — left open, it keeps the
+            # cursor hidden and stdout routed through its own capture, so
+            # the NEXT prompt below renders invisibly even though input
+            # still works, making the session look silently frozen.
+            emergency_reset_live()
 
     while True:
         try:
-            prompt_tokens = [("class:prompt", "❯ ")]
+            prompt_tokens = [("class:prompt", "🤖 ❯ ")]
             raw = await session.prompt_async(prompt_tokens)
         except KeyboardInterrupt:
             if _task and not _task.done():
@@ -547,6 +649,13 @@ async def repl(args: argparse.Namespace, task_override: str | None):
                 console.print("[yellow]  usage: /rounds N[/]")
             continue
 
+        if low[0] == "/auto":
+            edit_gate.auto_accept = not edit_gate.auto_accept
+            state = "enabled — edits apply without asking" if edit_gate.auto_accept \
+                else "disabled — edits ask for confirmation again"
+            console.print(f"[green]  auto-accept {state}[/]")
+            continue
+
         # ── send to agent ─────────────────────────────────────────────────
         await _run_task(text)
 
@@ -570,7 +679,7 @@ def main():
                         help="Task (omit for interactive REPL)")
     parser.add_argument("--root", default=".",
                         help="Project root (default: current dir)")
-    parser.add_argument("--model", default="qwen2.5-coder-7b-instruct",
+    parser.add_argument("--model", default="qwen/qwen3.5-9b",
                         metavar="MODEL")
     parser.add_argument("--context", type=int, default=24000, metavar="N",
                         help="Context budget in chars (default 24000)")
@@ -578,6 +687,8 @@ def main():
                         help="Max output tokens per LLM call (default 8192)")
     parser.add_argument("--rounds", type=int, default=25, metavar="N",
                         help="Max agent iterations per task (default 25)")
+    parser.add_argument("-y", "--yes", action="store_true",
+                        help="Auto-accept file edits without confirmation (default: ask)")
 
     args = parser.parse_args()
     try:
