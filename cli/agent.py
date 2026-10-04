@@ -1198,7 +1198,7 @@ async def run(
     language: str,
     conversation: list[dict],
     *,
-    model: str      = "qwen/qwen3.5-9b",
+    model: str      = "deepseek-r1-distill-qwen-14b",
     max_tokens: int = 8192,
     max_rounds: int = 24,
     context_budget: int = 32000,
@@ -1233,6 +1233,18 @@ async def run(
     _any_tool_called: bool = False     # has ANY tool been called this task (edit or otherwise)?
     _tool_result_cache: dict[str, str] = {}  # name:args key → result, for non-edit tools only
     _consecutive_failures: int = 0     # consecutive [error]/[skipped] tool results (any tool)
+    # Regression: this counter alone missed a real stuck pattern — diagnosed
+    # live fixing a RecursionError bug, the model ran pytest, saw it fail,
+    # applied a plausible-looking edit (which DISPATCHED successfully —
+    # edit_file reported success, so _consecutive_failures stayed at 0),
+    # re-ran pytest, saw the SAME failure again, and repeated this cycle
+    # with no escalation — never once reaching for search_web/search_github
+    # despite the identical failure persisting across multiple patch
+    # attempts, because nothing was ever classified as a "failure" at the
+    # tool-dispatch level. Tracks consecutive test-command runs whose
+    # OUTPUT still shows failures, independent of whether the edits in
+    # between dispatched cleanly.
+    _consecutive_test_failures: int = 0
     _rounds_since_edit_success: int = 0  # rounds elapsed since the last successful edit_file/write_file
     # Regression: unlike a failed tool call, a reasoning-exhausted/repetition-
     # aborted round `continue`s straight to the next round WITHOUT ever
@@ -1907,6 +1919,28 @@ async def run(
                 _consecutive_failures += 1
             else:
                 _consecutive_failures = 0
+
+            # ── repeated test-command failures (patches not landing) ────────
+            # See _consecutive_test_failures' declaration for the regression
+            # this covers. Only test-shaped run_command calls move this
+            # counter; everything else (reads, unrelated commands) leaves it
+            # untouched so it purely tracks "how many times in a row has
+            # verification still failed", regardless of what happened in
+            # between.
+            if name == "run_command" and re.search(
+                    r"\bpytest\b|\bunittest\b", args.get("command", "")):
+                if "FAILED" in result or re.search(r"\bERROR\b", result):
+                    _consecutive_test_failures += 1
+                else:
+                    _consecutive_test_failures = 0
+                if _consecutive_test_failures == 3:
+                    conversation.append({"role": "user", "content":
+                        "[System: the test command has now failed 3 times in a row, even "
+                        "though you've been applying edits in between — whatever approach "
+                        "you're taking isn't converging. Before patching again, try "
+                        "search_web or search_github for how this is correctly implemented "
+                        "(name the specific function/algorithm involved), then apply what "
+                        "you find.]"})
 
             # ── function-read → force patch reminder ─────────────────────
             # After a successful sed read of a function body (≥ 10 lines,

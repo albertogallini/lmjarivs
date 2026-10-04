@@ -842,6 +842,64 @@ class TestStuckLoopSuggestsSearchTools:
         assert "search_web" in nudges[0]
         assert "search_github" in nudges[0]
 
+    def test_nudge_after_repeated_test_failures_despite_successful_edits(self, tmp_path, monkeypatch):
+        """
+        Regression: diagnosed live fixing a real RecursionError bug — the
+        model ran pytest, saw it fail, applied a plausible-looking edit
+        (which DISPATCHED successfully, so _consecutive_failures never
+        moved), re-ran pytest, saw the SAME failure again, and repeated
+        this cycle with no escalation — never once reaching for
+        search_web/search_github despite the identical failure persisting
+        across multiple patch attempts, because nothing was ever classified
+        as a "failure" at the tool-dispatch level. A SEPARATE counter must
+        track consecutive test-command runs whose OUTPUT still shows
+        failures, independent of whether the edits in between succeeded.
+        """
+        from cli import agent as coding_agent
+
+        target = tmp_path / "a.py"
+        target.write_text("x = 1\n")
+
+        # 3 cycles of: run a "pytest" stand-in that still reports FAILED,
+        # then a successful (dispatch-wise) edit — mirrors the real
+        # transcript, where _consecutive_failures stayed at 0 throughout.
+        calls = []
+        for i in range(3):
+            calls.append((None, [{
+                "id": f"t{i}", "type": "function",
+                "function": {"name": "run_command",
+                             "arguments": json.dumps({
+                                 "command": "echo '1 FAILED, 4 passed' && echo pytest ran",
+                             })},
+            }], None))
+            calls.append((None, [{
+                "id": f"e{i}", "type": "function",
+                "function": {"name": "edit_file",
+                             "arguments": json.dumps({
+                                 "path": "a.py",
+                                 "old_string": "x = 1" if i == 0 else f"x = {i}",
+                                 "new_string": f"x = {i + 1}",
+                             })},
+            }], None))
+        calls.append(("Done — task is complete.", None, None))
+
+        async def fake_stream_llm(payload, printer=None):
+            return calls.pop(0)
+
+        monkeypatch.setattr(coding_agent, "_stream_llm", fake_stream_llm)
+
+        conv: list[dict] = []
+        asyncio.run(coding_agent.run(
+            "fix a.py", "", tmp_path, "Python", conv,
+            model="m", max_tokens=100, max_rounds=15, context_budget=10000,
+        ))
+
+        nudges = [m["content"] for m in conv if m.get("role") == "user"
+                  and "failed 3 times in a row" in str(m.get("content", ""))]
+        assert nudges, "expected the repeated-test-failure nudge to have fired"
+        assert "search_web" in nudges[0]
+        assert "search_github" in nudges[0]
+
 
 class TestStalledStreamDetection:
     """

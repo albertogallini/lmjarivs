@@ -31,7 +31,7 @@ from cli.agent import run as agent_run
 
 # ── model / config shared by every test ──────────────────────────────────────
 
-MODEL   = "qwen/qwen3.5-9b"
+MODEL   = "deepseek-r1-distill-qwen-14b"
 ROUNDS  = 10
 TOKENS  = 4096
 BUDGET  = 24000

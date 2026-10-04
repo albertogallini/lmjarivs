@@ -5,8 +5,8 @@ Each test drives cli.agent.run() against a real LM Studio model and verifies:
   1. The LLM produced a non-empty final answer
   2. search_github was actually invoked (captured from the mutated conversation)
 
-LM Studio must be running on localhost:1234 with qwen/qwen3.5-9b available
-(JIT-loadable). Run:
+LM Studio must be running on localhost:1234 with deepseek-r1-distill-qwen-14b
+available (JIT-loadable). Run:
     venv/bin/python -m pytest tests/test_github_search_via_llm.py -v -s --timeout=400 -m integration
 
 Skip (unit-tests only):
@@ -27,7 +27,7 @@ from cli.agent import run as agent_run
 
 pytestmark = pytest.mark.integration
 
-MODEL   = "qwen/qwen3.5-9b"
+MODEL   = "deepseek-r1-distill-qwen-14b"
 ROUNDS  = 4      # only need to confirm the tool gets called, not a full follow-through
 TOKENS  = 2048
 BUDGET  = 16000

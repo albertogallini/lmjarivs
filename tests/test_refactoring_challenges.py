@@ -35,7 +35,7 @@ import pytest
 sys.path.insert(0, ".")
 from cli.agent import run as agent_run
 
-MODEL     = "qwen/qwen3.5-9b"
+MODEL     = "deepseek-r1-distill-qwen-14b"
 ROUNDS    = 14
 TOKENS    = 4096
 BUDGET    = 24000

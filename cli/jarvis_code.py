@@ -679,7 +679,7 @@ def main():
                         help="Task (omit for interactive REPL)")
     parser.add_argument("--root", default=".",
                         help="Project root (default: current dir)")
-    parser.add_argument("--model", default="qwen/qwen3.5-9b",
+    parser.add_argument("--model", default="deepseek-r1-distill-qwen-14b",
                         metavar="MODEL")
     parser.add_argument("--context", type=int, default=24000, metavar="N",
                         help="Context budget in chars (default 24000)")
