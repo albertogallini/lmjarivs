@@ -1,0 +1,870 @@
+"""
+The Jarvis squad: six subagents, each a stage in one pipeline, replacing
+the old single Jarvis/Ultron/Vision loop.
+
+  Mark1-Gatherer      -- gathers outside information (Google/GitHub)
+                          before anything is designed or written.
+  FRIDAY-Spec         -- turns the task + Gatherer's findings into a short,
+                          falsifiable Definition of Done -- BEFORE anyone
+                          designs or writes code -- so Architect designs to
+                          it and Tester/Rescue-User both judge against the
+                          SAME checklist instead of each re-reading the raw
+                          task and inventing their own bar.
+  Mark2-Architect     -- turns the task + Gatherer's findings + FRIDAY-Spec's
+                          Definition of Done + the real codebase into a
+                          concrete implementation plan, broken into small,
+                          ordered steps (see architect.parse_steps) --
+                          BleedingEdge-Coder runs on a small local model, so
+                          handing it one big multi-part plan in one shot is
+                          exactly what it chokes on.
+  BleedingEdge-Coder  -- executes the plan ONE STEP AT A TIME (the existing
+                          cli.agent.run() tool loop, unchanged -- just given
+                          one step's instruction instead of the whole plan),
+                          with Hulkbuster-Tester reviewing each step's real
+                          evidence before the next step is attempted.
+  Hulkbuster-Tester   -- adversarial QA against real evidence (file diffs,
+                          test output, and -- when its own configured model
+                          is vision-capable -- images, when the evidence
+                          alone can't settle a dispute) AND against
+                          FRIDAY-Spec's Definition of Done, when given.
+  Rescue-User         -- the actual human (or, headless, an AI stand-in)
+                          giving final sign-off, also against the
+                          Definition of Done when given.
+
+Two FURTHER roles exist but are deliberately NOT part of the fixed
+pipeline above -- they only run when a specific step actually needs them:
+  Mark42-Artist       -- generates a game-art image (sprite, background,
+                          texture) from a text brief. Runs ONLY when
+                          Mark2-Architect marks a step "[GENERATE-IMAGE:
+                          ...]" (see architect.parse_asset_marker), or the
+                          user asks for art directly.
+  EDITH-Animator      -- generates/animates video from a text brief,
+                          optionally given an existing image to animate
+                          (image-to-video). Runs ONLY when a step is
+                          marked "[GENERATE-VIDEO: ...]".
+Both talk to an externally-managed stable-diffusion.cpp `sd-server`
+process (see cli.artist/cli.animator's own module docstrings for why this
+is architecturally a different kind of model than every other role's
+chat/vision LLM, and why that's NOT an LM-Studio-vs-raw-llama.cpp choice
+the way BleedingEdge-Coder's own external-server option is) -- same
+externally-managed-server lifecycle every other external role already
+uses (see _ensure_role below), same one-model-at-a-time guarantee.
+
+Each of the six roles above (and the two situational ones) can be configured to run on its OWN model --
+see cli.jarvis_code's --model-config (a JSON file mapping role name ->
+{"model": ..., "context": ...}) and the --coder-model/--coder-model-context
+shortcut for the single most common override. config["role_models"] holds
+this mapping; _role_model() resolves a role's (model, context), falling
+back to config["model"] (the squad's default) when a role has no override.
+Only ONE model is EVER resident in LM Studio at once: every role-to-role
+transition that actually changes which model is needed goes through
+agent.ensure_role_model, which forces a clean unload-everything-then-load
+before that role's turn -- the user's explicit requirement, since running
+two local models side by side is exactly what blew out this machine's
+memory earlier. When role_models is empty (the default), _ensure_role is a
+complete no-op (not even a status check) and the whole squad shares one
+model exactly as before -- zero behavior change for existing single-model
+runs.
+
+Feedback flows backward exactly one hop at a time: Rescue-User's pushback
+goes to Hulkbuster-Tester/BleedingEdge-Coder; if BleedingEdge-Coder can't
+satisfy Hulkbuster-Tester after CODER_ATTEMPTS_PER_PLAN tries against the
+SAME step of the plan, the problem escalates to Mark2-Architect to
+redesign the WHOLE plan (not just that one step); if
+Mark2-Architect's redesigns keep failing after
+ARCHITECT_REDESIGNS_PER_FINDINGS tries, it escalates further back to
+Mark1-Gatherer for fresh research -- FRIDAY-Spec also re-runs at that point
+(fresh findings may change what "done" should even mean), but NOT on every
+Mark2-Architect redesign in between: the Definition of Done is meant to be
+the fixed contract redesigns work WITHIN, not something that moves every
+time a redesign is tried. Those two constants are small, fixed, internal
+tuning (not CLI-exposed) -- per-stage work is kept to small, bounded steps
+on purpose.
+
+The one externally meaningful budget is max_cycles (default
+DEFAULT_MAX_CYCLES, override via --max-cycles): the TOTAL number of
+coder-attempt + tester-review cycles across every escalation level, in this
+one run, before the squad gives up honestly -- reporting the last real
+attempt, not a fabricated success -- rather than looping forever.
+
+When that budget runs out, Rescue-User (interactively) gets one final look
+at the last attempt -- including launching it for real, see
+cli.user_gate._launch_for_viewing -- before the squad actually reports
+failure. If they approve despite Hulkbuster-Tester's disagreement, that's
+accepted (final human sign-off beats an automated verdict). Otherwise, per
+the user's explicit request, the squad honestly admits the result isn't
+good enough and asks how many MORE cycles to try (see
+cli.user_gate.ask_for_more_cycles) -- offering a concrete suggestion (see
+_more_cycles_suggestion) based on the squad's own state: how many plan
+steps are still unfinished when that's the issue, or an honest "more
+cycles alone may not fix a recurring problem" when the SAME check keeps
+failing after repeated redesigns. Any feedback given alongside that choice
+feeds a real Mark2-Architect redesign, same as before -- but UNLIKE the
+one-time bonus this replaces, the human may be asked again (and again)
+every time the (now larger) budget runs out, since a real person is
+making each extension decision, not an automatic unbounded loop.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from . import agent as coding_agent
+from . import animator, architect, artist, coder, scout, spec, tester, user_gate
+from .ui import console, print_labeled_markdown, run_stats_reset
+
+# The eight squad roles a model can be independently assigned to -- see
+# cli.jarvis_code's --model-config. Keys into config["role_models"].
+# "artist"/"animator" are the two situational, non-pipeline roles (see
+# this module's own docstring) -- included here so they get the SAME
+# externally-managed-server lifecycle machinery (_role_base_url/
+# _role_start_command/_ensure_role, all already generic over any role
+# string) as every other role, at zero extra cost.
+ROLE_NAMES = ("gatherer", "spec", "architect", "coder", "tester", "user", "artist", "animator")
+
+# Internal escalation tuning -- deliberately small and NOT CLI-exposed, so
+# each hop in the backward cascade stays a small, bounded step rather than
+# its own open-ended budget. The externally meaningful knob is max_cycles.
+CODER_ATTEMPTS_PER_PLAN = 3          # BleedingEdge-Coder tries this many times against ONE plan before Mark2-Architect redesigns
+ARCHITECT_REDESIGNS_PER_FINDINGS = 2  # Mark2-Architect redesigns this many times before Mark1-Gatherer re-gathers
+
+DEFAULT_MAX_CYCLES = 10  # total cycles across the whole pipeline before giving up honestly -- override via --max-cycles
+
+# Bounds on the SUGGESTED (not enforced) cycle count the "one last look"
+# give-up check (see run_task/_more_cycles_suggestion) offers the human --
+# the human can always type any other number; this only shapes the default
+# so it's never a silly suggestion like "0 more" or "200 more".
+_MIN_SUGGESTED_EXTRA_CYCLES = 1
+_MAX_SUGGESTED_EXTRA_CYCLES = 10
+
+# Cap on how many confirmed issues stay visible in every subsequent coder/
+# architect prompt -- bounded so cycle 10's prompt isn't carrying cycle 1's
+# noise verbatim; small and simple on purpose, like every other per-stage
+# step in this pipeline.
+MAX_KNOWN_ISSUES = 5
+
+
+def _role_model(config: dict, role: str) -> tuple[str, int | None]:
+    """
+    Resolve the (model, context) to use for `role` -- one of ROLE_NAMES.
+    Falls back to (config["model"], None) -- the squad's own default
+    model, with ITS OWN unconstrained context -- when `role` has no entry
+    in config.get("role_models", {}), or that entry names no model. The
+    common single-shared-model run always resolves here, at zero cost
+    beyond a dict lookup -- no LM Studio call, no reload.
+    """
+    override = (config.get("role_models") or {}).get(role) or {}
+    model = override.get("model") or config["model"]
+    context = override.get("context")
+    return model, context
+
+
+def _has_role_overrides(config: dict) -> bool:
+    """True iff ANY role has been given a model different from the
+    squad's default (config["model"]) -- gates every per-role swap call
+    below so the common single-shared-model case never even queries LM
+    Studio's /v1/models between roles."""
+    roles = config.get("role_models") or {}
+    return any((r or {}).get("model") and (r or {}).get("model") != config["model"] for r in roles.values())
+
+
+def _role_base_url(config: dict, role: str) -> str | None:
+    """The externally-managed inference endpoint configured for `role`
+    (see cli.jarvis_code's --model-config "base_url" field / --coder-
+    base-url shortcut), or None for the common case of every role sharing
+    LM Studio's own managed endpoint. See agent.set_endpoint_override's
+    docstring for why this exists -- a role on its own base_url skips the
+    whole lms unload/load swap dance in _ensure_role below, since that
+    server isn't something `lms` knows about or can swap for us."""
+    return (config.get("role_models") or {}).get(role, {}).get("base_url")
+
+
+def _role_start_command(config: dict, role: str) -> list[str] | None:
+    """The command (argv list) that starts `role`'s externally-managed
+    server (see cli.jarvis_code's --model-config "start_command" field),
+    letting agent.ensure_external_server launch and stop it automatically
+    around this role's turns -- WITHOUT this, a "base_url"-only role is
+    assumed to already be running, managed entirely outside jarvis, and
+    _ensure_role cannot enforce the one-model-at-a-time guarantee for it
+    (the user remains responsible for that themselves in that case)."""
+    return (config.get("role_models") or {}).get(role, {}).get("start_command")
+
+
+def _role_download_url(config: dict, role: str) -> str | None:
+    """The URL (see cli.jarvis_code's --model-config "download_url" field)
+    agent.ensure_model_files_downloaded fetches `role`'s own .gguf file
+    from if it's missing on disk -- None (the common case) means a
+    missing file fails with a clear, actionable message instead of being
+    auto-fetched."""
+    return (config.get("role_models") or {}).get(role, {}).get("download_url")
+
+
+def _role_health_check_url(config: dict, role: str) -> str | None:
+    """The URL (see cli.jarvis_code's --model-config "health_check_url"
+    field) agent.ensure_external_server polls to decide `role`'s server
+    is ready, overriding the default llama-server-shaped guess (see that
+    function's own docstring) -- REQUIRED for any external role whose
+    server isn't llama-server (e.g. Mark42-Artist/EDITH-Animator's
+    sd-server, see cli.artist/cli.animator); the Coder's own config needs
+    no change (None keeps today's default behavior)."""
+    return (config.get("role_models") or {}).get(role, {}).get("health_check_url")
+
+
+async def _ensure_role(config: dict, role: str) -> None:
+    """
+    Ensure the model configured for `role` (see cli.jarvis_code's
+    --model-config / --coder-model flags) is the ONLY model resident
+    ANYWHERE -- in LM Studio, or as an externally-managed server this
+    function itself starts/stops -- swapping via agent.ensure_role_model
+    (LM-Studio-managed) or agent.ensure_external_server (a role with its
+    own "start_command") when it differs from whatever's currently
+    resident. This is the user's explicit, standing requirement: jarvis
+    never runs two models side by side. The enforcement is ADAPTIVE, not a
+    blind always-tear-down: agent.maybe_stop_external_server/
+    ensure_external_server check real, CURRENT memory headroom first (see
+    agent._safe_to_skip_teardown) and only skip tearing something down
+    when there's actually enough room to let both be briefly resident --
+    otherwise they fall back to the original teardown-first behavior that
+    prevented the severe page-cache thrashing diagnosed live (a 2048-token
+    prompt took 2.5+ hours at 0.23 tokens/sec with no memory check at all,
+    an externally-managed 30B model and LM Studio's own resident model
+    both competing for the same limited RAM with zero headroom to spare).
+    This avoids paying a full cold-restart penalty (the external server's
+    mmap'd weights evicted and re-read from SSD from scratch) on every
+    role alternation when it isn't actually necessary for safety. No-ops
+    entirely (not even a status check) when no role has been given a
+    model different from the squad's default AND no role has an external
+    server configured, so a plain single-model run costs nothing extra.
+    Call this immediately before every LLM call made on behalf of a
+    specific squad role.
+
+    A role with "base_url" but no "start_command" is the one case this
+    function CANNOT enforce the guarantee for (adaptively or otherwise) --
+    that server is assumed already running, managed entirely outside
+    jarvis (useful for manual testing), and the user is responsible for
+    not also having an LM-Studio model loaded while it's in use.
+    """
+    base_url = _role_base_url(config, role)
+    start_command = _role_start_command(config, role)
+    coding_agent.set_endpoint_override(base_url)
+    if base_url:
+        if start_command:
+            await coding_agent.ensure_external_server(
+                base_url, start_command,
+                download_url=_role_download_url(config, role),
+                health_check_url=_role_health_check_url(config, role),
+            )
+        return
+    await coding_agent.maybe_stop_external_server()
+    if not _has_role_overrides(config):
+        return
+    model, context = _role_model(config, role)
+    await coding_agent.ensure_role_model(model, context)
+
+
+def _coder_overridden(config: dict) -> bool:
+    """True iff BleedingEdge-Coder specifically has been given a
+    different model than the squad's default -- gates the weak-coder-
+    specific accommodations below (doubled step cap, focused per-step
+    task text with no full-plan dump, no cross-step conversation
+    carryover) that assume a coder override implies a smaller/weaker
+    model than the rest of the squad (why else configure it separately)."""
+    coder_model, _ = _role_model(config, "coder")
+    return coder_model != config["model"]
+
+
+def _steps_cap(config: dict) -> int:
+    """
+    architect.parse_steps's max_steps: doubled when BleedingEdge-Coder
+    runs on a separate model (see _coder_overridden), on the assumption
+    that's typically a SMALLER/weaker model than the squad's main one --
+    trading more, smaller steps for a shared cycle budget that stretches
+    further per step is the right call for a model that chokes on
+    anything bigger (diagnosed live: a bundled multi-fix step repeatedly
+    burned a weak coder's entire round budget on reading alone, never
+    reaching an edit). Unchanged (architect._MAX_STEPS) for the common
+    single-shared-model case.
+    """
+    return architect._MAX_STEPS * 2 if _coder_overridden(config) else architect._MAX_STEPS
+
+
+# Safety margin (tokens) subtracted from an external server's own ctx
+# window before using it as a context_budget cap -- see
+# _coder_context_budget. Leaves room for the server's own internal
+# bookkeeping/special tokens rather than landing EXACTLY at the ceiling.
+_EXTERNAL_CTX_SAFETY_MARGIN_TOKENS = 1024
+
+
+def _coder_context_budget(config: dict) -> int:
+    """
+    The context_budget (in CHARS, same unit as config["context_budget"])
+    to actually use for BleedingEdge-Coder. Normally identical to the
+    squad's own default (config["context_budget"], from --context) -- but
+    when the coder role is routed to an externally-managed server with
+    its own start_command (see cli.agent.ensure_external_server), that
+    server was started with its OWN, independently-configured context
+    window (-c/--ctx-size/--context-size -- see cli.agent.
+    _external_server_ctx_tokens_from_command), which can be smaller than
+    the squad's default.
+
+    Regression this directly fixes: diagnosed live -- WITHOUT this cap,
+    BleedingEdge-Coder's conversation was allowed to keep growing toward
+    the squad's own (often much larger) --context budget, completely
+    independent of what the external server could actually accept. Once
+    the conversation exceeded the server's real ctx window, EVERY further
+    request was flatly rejected with a 500 "exceeds the available context
+    size" error -- which jarvis correctly reports as unrecoverable for an
+    externally-managed server (it cannot resize an already-running
+    server's loaded context on the fly, see _stream_llm's external-server
+    branch), but the squad then just retried the IDENTICAL oversized
+    conversation every subsequent cycle, burning the whole max_cycles
+    budget with zero progress (observed live: 15 of 20 cycles spent stuck
+    re-failing the exact same step for this exact reason). Capping
+    context_budget here lets cli.agent.run()'s own trim/elision machinery
+    proactively keep the conversation under the REAL ceiling, so the 500
+    simply never happens in the first place -- a prevention, not a
+    reaction to the failure after the fact.
+    """
+    start_command = _role_start_command(config, "coder")
+    if not start_command:
+        return config["context_budget"]
+    ctx_tokens = coding_agent._external_server_ctx_tokens_from_command(start_command)
+    if ctx_tokens is None:
+        return config["context_budget"]
+    capped_chars = max(ctx_tokens - _EXTERNAL_CTX_SAFETY_MARGIN_TOKENS, 1) * 4
+    return min(config["context_budget"], capped_chars)
+
+
+def _coder_task_text(
+    task: str, plan: str, step_desc: str, step_index: int, total_steps: int,
+    known_issues: list[str], *, focused: bool = False,
+) -> str:
+    """
+    Regression this directly fixes: diagnosed live -- once
+    Hulkbuster-Tester's repeated challenges escalated to Mark2-Architect
+    for a redesign, the FRESH plan-based task text handed to
+    BleedingEdge-Coder carried only the original request + the new plan,
+    silently dropping the specific, concrete bugs Hulkbuster-Tester had
+    already confirmed (e.g. a named AttributeError). A redesign is a new
+    APPROACH, not permission to forget what's already known to be broken
+    -- known_issues (accumulated across the whole run, see run_task) is
+    always included so BleedingEdge-Coder stays focused on actually
+    fixing them, not just re-attempting the original request in the
+    abstract.
+
+    BleedingEdge-Coder runs on a small local model that chokes on a whole
+    multi-part plan at once -- the full plan is included as CONTEXT ONLY;
+    the one thing it's actually told to DO right now is `step_desc`
+    (step_index+1 of total_steps, from architect.parse_steps(plan)).
+
+    `focused=True` (see cli.squad._coder_overridden) drops the full plan
+    dump entirely -- diagnosed live running a separate, weaker coder
+    model: even as "context only", a 16-step plan's full text was real
+    tokens the model had to read on EVERY turn before even starting on
+    its one small step, on top of re-reading the target file itself --
+    cutting it to just the one step's instruction is exactly the
+    "smaller, more focused task" a model this constrained needs to
+    actually reach edit_file instead of burning its round budget on
+    reading alone.
+
+    Regression this ALSO fixes (same underlying issue as `focused`, but
+    for the raw `task` itself rather than the plan): a task written as
+    several large, independently-complete FIX blocks (each with its own
+    exact code to apply) still got reproduced in FULL on every single
+    round for every single step, once split -- the coder doing step 2 of
+    5 still saw all 5 fixes' full code every turn, giving a model this
+    size both far more context to burn (compounding into context-
+    compression even mid-step) and a standing temptation to "helpfully"
+    work ahead or substitute its own version of a LATER fix, since that
+    fix's complete code was sitting right there. When total_steps > 1,
+    the full task is replaced with a short, bounded pointer back to it --
+    `step_desc` (from architect.parse_steps) is what actually carries
+    this step's own instructions, so the model doesn't need the other
+    steps' content to do its one job.
+    """
+    task_for_step = (
+        task if total_steps <= 1 else
+        f"(part of a larger task, split into {total_steps} steps -- your job this turn is ONLY "
+        f"the step below; ignore anything else the larger task may have mentioned)\n"
+        f"{task[:300]}{'…' if len(task) > 300 else ''}"
+    )
+    if focused:
+        text = f"{task_for_step}\n\n[YOUR ONLY JOB RIGHT NOW -- step {step_index + 1} of {total_steps}]\n{step_desc}"
+    else:
+        text = (
+            f"{task_for_step}\n\n"
+            f"[{architect.CODENAME}'s full plan, for context only -- do NOT attempt the whole thing at "
+            f"once]\n{plan}\n\n"
+            f"[YOUR ONLY JOB RIGHT NOW -- step {step_index + 1} of {total_steps}]\n{step_desc}"
+        )
+    if known_issues:
+        issues_block = "\n".join(f"- {d}" for d in known_issues)
+        text += (
+            f"\n\n[Confirmed issues from earlier review(s) -- {tester.CODENAME} found these "
+            f"SPECIFIC, real problems before. The new implementation must actually fix them, "
+            f"not just restate the original request]\n{issues_block}"
+        )
+    return text
+
+
+def _feedback_task_text(source: str, detail: str) -> str:
+    """
+    Per the user's explicit request: every same-step retry -- not just a
+    hard runtime crash (see _runtime_error_task_text) -- must be maximally
+    incremental, scoped to the ONE problem {source} just found, nothing
+    else. An EARLIER version of this also appended every other
+    accumulated known_issue ("Also still outstanding from earlier
+    review(s): ...") to every single retry -- reasonable for NOT losing
+    track of confirmed bugs across a redesign (that purpose is still
+    served: see _coder_task_text's own known_issues block, used when
+    starting a fresh step or a fresh plan), but it worked against "fix
+    one thing at a time" for the common case of simply retrying the SAME
+    step -- a model already struggling to finish one fix doesn't need
+    three others listed alongside it as homework.
+    """
+    return (
+        f"[ISOLATED FIX -- {source} reviewed your last attempt and found ONE specific problem. "
+        f"Do NOT work on anything else from the task/step in this turn -- your ONLY job is to fix "
+        f"this one thing.]\n\n"
+        f"{source}'s finding: {detail}\n\n"
+        f"Fix ONLY this. Once it's addressed, stop -- do not attempt any other part of the step."
+    )
+
+
+def _runtime_error_task_text(task: str, test_output: str) -> str:
+    """
+    Per the user's own request: when the previous attempt CRASHED with a
+    real interpreter error (tester.Verdict.is_runtime_error -- the
+    deterministic _runtime_failure_reason gate, not an LLM opinion), hand
+    BleedingEdge-Coder a retry scoped to ONLY that crash, with the exact
+    traceback attached (_feedback_task_text's isolated framing is also
+    maximally narrow, but has no traceback to show -- a crash's exact
+    error text is worth including verbatim here instead of paraphrasing
+    it through an LLM's own verdict prose). One small thing at a time:
+    make it run again, nothing else, before resuming the rest of the step.
+    """
+    return (
+        f"[ISOLATED BUGFIX -- the program CRASHED when actually run just now. Do NOT work on "
+        f"anything else from the task/plan in this turn -- your ONLY job is to make it run again "
+        f"without this specific error.]\n\n"
+        f"Original task (context only, do not act on the rest of it yet): {task}\n\n"
+        f"Exact error from actually running the program:\n{test_output}\n\n"
+        f"Fix ONLY this crash. Once the program runs without it, stop -- do not attempt any other "
+        f"plan item in this same turn."
+    )
+
+
+def _more_cycles_suggestion(verdict: "tester.Verdict", steps: list[str], step_index: int) -> tuple[str, int]:
+    """
+    Honest, state-based suggestion for run_task's give-up prompt (see
+    user_gate.ask_for_more_cycles) -- never a blind guess. Two distinct
+    cases, each needing different, honest framing:
+      1. The plan itself still has unfinished steps -- more cycles are
+         plausibly just what's needed to get through them, so suggest
+         roughly one cycle per remaining step (capped so the suggestion
+         is never silly either way).
+      2. Every step is already attempted (the CURRENT, final step keeps
+         failing the same check after repeated redesigns) -- more cycles
+         alone may not fix a genuinely recurring problem; say so plainly
+         rather than oversell a bigger number as a guaranteed fix.
+    Returns (suggestion text, suggested cycle count) -- the human sees
+    both and may type any other number instead.
+    """
+    remaining = max(len(steps) - step_index, 0)
+    if remaining > 1:
+        suggested = min(max(remaining, _MIN_SUGGESTED_EXTRA_CYCLES), _MAX_SUGGESTED_EXTRA_CYCLES)
+        return (
+            f"Suggestion: {remaining} of {len(steps)} plan step(s) are still unfinished -- "
+            f"about {suggested} more cycle(s) may be enough to get through them.",
+            suggested,
+        )
+    return (
+        f"Suggestion: the squad kept failing the same check after repeated attempts and "
+        f"redesigns ({verdict.detail[:200]!r}) -- more cycles alone may not fix a genuinely "
+        f"recurring issue like this; simplifying the task or its reference requirements may "
+        f"help more than just retrying. A handful more cycles can still be worth a try.",
+        5,  # a modest default -- NOT _MAX_SUGGESTED_EXTRA_CYCLES, since more cycles are
+            # explicitly NOT the confident fix in this branch
+    )
+
+
+async def run_task(
+    task: str, codebase_ctx: str, root: Path, language: str, conversation: list[dict],
+    confirm_edit, config: dict, *, images: list[dict] | None = None, interactive: bool = True,
+    tester_enabled: bool = True,
+) -> str:
+    """
+    Run `task` through the full squad pipeline. Falls straight through to
+    BleedingEdge-Coder alone (no Gatherer/Spec/Architect/Tester/User) for
+    plain questions, or when `tester_enabled` is False.
+    """
+    model = config["model"]
+    max_cycles = config.get("max_cycles", DEFAULT_MAX_CYCLES)
+    vlm_model = config.get("vlm_model") or user_gate.DEFAULT_VLM_MODEL
+    # See _coder_context_budget's own docstring for the regression this
+    # prevents -- an external coder server's own, smaller ctx window
+    # (-c/--ctx-size) otherwise gets silently exceeded by a conversation
+    # allowed to grow toward the squad's own (often much larger) budget.
+    coder_context_budget = _coder_context_budget(config)
+    if coder_context_budget < config["context_budget"]:
+        console.print(
+            f"  [dim]BleedingEdge-Coder's context budget capped to "
+            f"{coder_context_budget // 4:,} tok to match its external server's own "
+            f"configured context window (was {config['context_budget'] // 4:,} tok)[/]"
+        )
+
+    if not tester_enabled or coding_agent._looks_like_question(task):
+        await _ensure_role(config, "coder")
+        coder_model, _ = _role_model(config, "coder")
+        return await coder.implement(
+            task, codebase_ctx, root, language, conversation,
+            model=coder_model, max_tokens=config["max_tokens"], max_rounds=config["max_rounds"],
+            context_budget=coder_context_budget, confirm_edit=confirm_edit, images=images,
+        )
+
+    await _ensure_role(config, "gatherer")
+    gatherer_model, _ = _role_model(config, "gatherer")
+    console.print(f"\n[bold cyan]🔰 {scout.CODENAME} gathering information…[/]")
+    findings = await scout.gather(task, None, model=gatherer_model, max_tokens=config["max_tokens"], root=root)
+
+    await _ensure_role(config, "spec")
+    spec_model, _ = _role_model(config, "spec")
+    console.print(f"\n[bold cyan]📋 {spec.CODENAME} writing the Definition of Done…[/]")
+    done_spec = await spec.define(task, findings, codebase_ctx, root,
+                                   model=spec_model, max_tokens=config["max_tokens"], images=images)
+
+    before_snapshot = tester.snapshot(root)
+    plan: str | None = None
+    steps: list[str] = []  # architect.parse_steps(plan) -- driven one at a time, see below
+    step_index = 0
+    architect_feedback: str | None = None
+    task_text = ""
+    pending_images = images
+    answer = ""
+    verdict: "tester.Verdict | None" = None
+    coder_attempts_this_plan = 0  # attempts against the CURRENT STEP of the current plan
+    architect_redesigns_this_findings = 0
+    known_issues: list[str] = []  # confirmed problems, accumulated across the whole run (see _coder_task_text)
+    # Mark42-Artist/EDITH-Animator's own retry feedback for the CURRENT asset-
+    # generation step -- unlike BleedingEdge-Coder, which gets Hulkbuster-
+    # Tester's CHALLENGE detail folded into its next task_text via
+    # _feedback_task_text, an asset step re-read the SAME original brief
+    # verbatim on every retry with zero course-correction (diagnosed live: a
+    # ball-sprite brief CHALLENGEd for "missing the required white outer
+    # ring" was resubmitted completely unchanged -- a blind reroll, not a
+    # guided fix). Reset to None whenever the step actually advances (PASS)
+    # or the whole plan is redesigned -- same lifecycle as coder_attempts_
+    # this_plan, since it's scoped to attempts against ONE step.
+    asset_retry_feedback: str | None = None
+
+    cycle = 0
+    while True:
+        cycle += 1
+        if cycle > max_cycles:
+            cycle -= 1  # this cycle never actually ran -- undo so a granted extension resumes cleanly
+            # Regression this directly addresses: diagnosed live -- Rescue-
+            # User only ever gets a turn when Hulkbuster-Tester actually
+            # PASSes. On a run where Tester never once agrees, the human
+            # never got a chance to look at the actual result themselves
+            # before the squad reported failure -- give them one final look
+            # (including launching the app, see
+            # cli.user_gate._launch_for_viewing) rather than silently
+            # giving up with no human touchpoint. Skipped when the LAST
+            # verdict was already PASS (the user already reviewed and
+            # rejected it THIS cycle, above -- asking again would just
+            # repeat that same prompt).
+            if interactive and verdict is not None and verdict.verdict != "PASS":
+                console.print(f"\n[bold yellow]🛡 {user_gate.CODENAME} — "
+                              f"one last look before giving up…[/]")
+                final_ruling = await user_gate.review_interactive(
+                    task, answer, verdict, root, vlm_model=vlm_model, done_spec=done_spec)
+                if final_ruling.approved:
+                    console.print(f"[bold green]🛡 {user_gate.CODENAME} says it's actually fine "
+                                  f"-- accepting it.[/]")
+                    return answer
+                if final_ruling.feedback:
+                    # Regression this directly addresses: diagnosed live --
+                    # the human's final-look feedback ("check, take a
+                    # screenshot and judge yourself") was being folded into
+                    # the give-up MESSAGE but never actually acted on --
+                    # the squad just stopped instead of trying again with
+                    # genuinely new information a human just supplied
+                    # (something no automated check could have produced,
+                    # e.g. a visual judgment call). Carry it forward as a
+                    # real Mark2-Architect redesign input if more cycles
+                    # are actually granted below.
+                    known_issues.append(final_ruling.feedback)
+                    known_issues = known_issues[-MAX_KNOWN_ISSUES:]
+                # Per the user's explicit request: don't just silently give
+                # up (or grant one fixed, hidden bonus) -- honestly admit
+                # the result isn't good enough and ask the human how many
+                # MORE cycles to try, with a concrete, state-based
+                # suggestion (see _more_cycles_suggestion) rather than a
+                # blind guess. 0 (or declining/no interactive stdin) gives
+                # up exactly as before this existed.
+                suggestion, suggested_n = _more_cycles_suggestion(verdict, steps, step_index)
+                extra_cycles = await user_gate.ask_for_more_cycles(suggestion, suggested_n)
+                if extra_cycles > 0:
+                    console.print(f"\n[bold cyan]🛠 continuing for {extra_cycles} more cycle(s)…[/]")
+                    if final_ruling.feedback:
+                        architect_feedback = (
+                            f"{user_gate.CODENAME} looked at this themselves (the live-launched "
+                            f"program included) and said it's still not right: {final_ruling.feedback}"
+                        )
+                    max_cycles += extra_cycles
+                    continue
+                extra = f"\n\nRescue-User's feedback: {final_ruling.feedback}" if final_ruling.feedback else ""
+            else:
+                extra = ""
+            break
+        if plan is None or architect_feedback is not None:
+            is_redesign = architect_feedback is not None
+            console.print(f"\n[bold cyan]🛠 {architect.CODENAME} "
+                          f"{'revising' if architect_feedback else 'designing'}…[/]")
+            # Regression: diagnosed live -- without this reset, the status
+            # footer blended Mark2-Architect's redesign time INTO
+            # BleedingEdge-Coder's next attempt (the only reset was after a
+            # verdict failure, not before a redesign), making a slow
+            # redesign look like part of an even slower coder attempt --
+            # exactly the "one ever-growing figure" problem run_stats_reset
+            # exists to prevent, just at a coarser granularity than needed.
+            run_stats_reset()
+            await _ensure_role(config, "architect")
+            architect_model, _ = _role_model(config, "architect")
+            plan = await architect.design(
+                task, findings, done_spec, codebase_ctx, root, feedback=architect_feedback,
+                model=architect_model, max_tokens=config["max_tokens"], images=images,
+            )
+            architect_feedback = None
+            coder_attempts_this_plan = 0
+            asset_retry_feedback = None
+            # A redesign is a new approach -- re-split it into fresh steps and
+            # start BleedingEdge-Coder over from the first one (see
+            # architect.parse_steps; falls back to a single step when the
+            # plan isn't "STEP n:"-formatted).
+            steps = architect.parse_steps(plan, max_steps=_steps_cap(config))
+            # Regression this fixes: diagnosed live -- a user-authored task
+            # already laid out as several independently-complete "FIX 1
+            # (...)" / "FIX 2 (...)" blocks (each with its own exact code)
+            # still collapsed to ONE step whenever Mark2-Architect's own
+            # plan failed to reproduce that structure as "STEP n:" markers
+            # (e.g. it just said "apply the fixes exactly as given").
+            # BleedingEdge-Coder then faced the ENTIRE multi-part task in a
+            # single step -- precisely the "big task at once" a 9B model
+            # chokes on. The task itself is at least as reliable a step
+            # boundary as the architect's paraphrase of it, so when the
+            # plan gives only one step but the raw task clearly has ≥2 of
+            # its own STEP/FIX/PART markers (see architect._STEP_RE),
+            # re-derive steps from the task directly instead.
+            if len(steps) <= 1 and len(list(architect._STEP_RE.finditer(task))) >= 2:
+                steps = architect.parse_steps(task, max_steps=_steps_cap(config))
+            step_index = 0
+            task_text = _coder_task_text(task, plan, steps[step_index], step_index, len(steps), known_issues,
+                                          focused=_coder_overridden(config))
+            if is_redesign:
+                # Regression this directly fixes: diagnosed live -- a
+                # redesigned plan explicitly said "change disk.r to
+                # disk._r", but BleedingEdge-Coder's very next tool call
+                # was edit_file(old_string="disk._r", new_string="disk.r")
+                # -- the OPPOSITE direction, reproducing an EARLIER cycle's
+                # own (already-disproven) fix direction instead of following
+                # the fresh instruction it had just been given. The
+                # conversation still held that earlier cycle's real tool
+                # calls going the other way, and the model anchored on
+                # that familiar pattern over the explicit new one. A
+                # redesign means the previous approach was WRONG -- carry
+                # forward the task/plan/known_issues (already explicit in
+                # task_text), not a transcript of disproven attempts that
+                # can actively mislead the next one. Mutate in place
+                # (not reassign) since the caller holds this exact list.
+                conversation.clear()
+
+        run_stats_reset()
+        # Per the user's explicit request: a step is not ALWAYS code --
+        # Mark2-Architect can mark one as needing generated game art
+        # instead (see architect.parse_asset_marker/its own _SYSTEM
+        # section). Checked fresh every cycle (not cached), so a step
+        # that gets re-attempted after a CHALLENGE is re-routed exactly
+        # the same way each time -- these two roles are never part of the
+        # fixed pipeline, only invoked when a step actually calls for them.
+        asset_marker = architect.parse_asset_marker(steps[step_index])
+        generated_asset_path: Path | None = None
+        if asset_marker:
+            kind, brief, source_image = asset_marker
+            if asset_retry_feedback:
+                # Steer the RETRY -- see asset_retry_feedback's own
+                # declaration for why a plain re-roll of the identical
+                # brief isn't good enough (diffusion generation has no
+                # memory of what Hulkbuster-Tester just rejected and why).
+                brief = (f"{brief}. IMPORTANT: a previous attempt at this exact brief was rejected "
+                         f"-- fix this specific problem this time: {asset_retry_feedback}")
+            role = "artist" if kind == "image" else "animator"
+            asset_base_url = _role_base_url(config, role)
+            if not asset_base_url:
+                # Degrade honestly -- same posture as every other sub-
+                # agent's own-failure handling -- rather than crashing on
+                # a None base_url, or silently skipping the step.
+                answer = (f"(no \"{role}\" entry configured in --model-config -- "
+                           f"cannot generate this {kind} asset: {brief!r})")
+                console.print(f"  [bold red]{answer}[/]")
+            else:
+                await _ensure_role(config, role)
+                if kind == "image":
+                    console.print(f"\n[bold cyan]🎨 {artist.CODENAME} generating step "
+                                  f"{step_index + 1}/{len(steps)}… (cycle {cycle}/{max_cycles})[/]")
+                    answer = await artist.generate(brief, root, base_url=asset_base_url)
+                else:
+                    console.print(f"\n[bold cyan]🎬 {animator.CODENAME} animating step "
+                                  f"{step_index + 1}/{len(steps)}… (cycle {cycle}/{max_cycles})[/]")
+                    answer = await animator.animate(brief, root, base_url=asset_base_url,
+                                                      source_image=source_image)
+                if not answer.startswith("("):
+                    # Fold the produced path into known_issues (reused as a
+                    # general "things the next step needs to know" channel,
+                    # not just confirmed problems) so a LATER code step --
+                    # e.g. "load assets/knight.png and blit it" -- knows the
+                    # real filename Mark42-Artist/EDITH-Animator actually
+                    # chose (see cli.artist._slugify).
+                    codename = artist.CODENAME if kind == "image" else animator.CODENAME
+                    note = f"{codename} produced: {answer}"
+                    if note not in known_issues:
+                        known_issues.append(note)
+                        known_issues = known_issues[-MAX_KNOWN_ISSUES:]
+                    # Give Hulkbuster-Tester the actual pixels, not just a
+                    # filename -- see tester.review's own docstring for the
+                    # live-diagnosed gap this closes (a blurry/incoherent
+                    # generated image otherwise passed on file-existence
+                    # alone, since _capture_pygame_screenshot never fires
+                    # for a changed .png/.mp4, only a changed .py script).
+                    generated_asset_path = root / answer
+            conversation.append({"role": "assistant", "content": f"[asset generation step] {answer}"})
+        else:
+            await _ensure_role(config, "coder")
+            console.print(f"\n[bold cyan]⚔ {coder.CODENAME} implementing step {step_index + 1}/{len(steps)}… "
+                          f"(cycle {cycle}/{max_cycles})[/]")
+            coder_model, _ = _role_model(config, "coder")
+            answer = await coder.implement(
+                task_text, codebase_ctx, root, language, conversation,
+                model=coder_model, max_tokens=config["max_tokens"], max_rounds=config["max_rounds"],
+                context_budget=coder_context_budget, confirm_edit=confirm_edit, images=pending_images,
+            )
+            pending_images = None  # only ever attached to the first coder turn of a fresh conversation
+        coder_attempts_this_plan += 1
+        is_final_step = step_index == len(steps) - 1
+
+        await _ensure_role(config, "tester")
+        tester_model, _ = _role_model(config, "tester")
+        # tester.review() prints its own "reviewing…" announcement.
+        verdict = await tester.review(
+            task, answer, root, before_snapshot, conversation,
+            model=tester_model, max_tokens=config["max_tokens"], done_spec=done_spec,
+            step_desc=steps[step_index], is_final_step=is_final_step, images=images,
+            generated_asset_path=generated_asset_path,
+        )
+
+        if verdict.verdict == "PASS" and not is_final_step:
+            # This step is done but the plan has more -- advance to the
+            # next one WITHOUT involving Rescue-User yet (same as today,
+            # the human only ever signs off on the FINAL result).
+            console.print(f"\n[green]🧪 {tester.CODENAME}:[/] step {step_index + 1}/{len(steps)} done -- "
+                           f"{verdict.detail}")
+            step_index += 1
+            coder_attempts_this_plan = 0
+            asset_retry_feedback = None
+            task_text = _coder_task_text(task, plan, steps[step_index], step_index, len(steps), known_issues,
+                                          focused=_coder_overridden(config))
+            if _coder_overridden(config):
+                # Regression this directly fixes: diagnosed live -- with a
+                # separate, weaker coder model, each PRIOR step's full
+                # tool-call history (every sed/read_file call, every
+                # BLOCKED guard it tripped) stayed in `conversation` and
+                # was resent on EVERY later step too, since conversation
+                # is otherwise only cleared on a redesign (see above) --
+                # not between steps of the SAME plan. That stale history
+                # alone pushed the per-turn prompt size up and ate into
+                # the cumulative-read budget before the step even started,
+                # for a model that already struggles to stay productive
+                # within a much smaller context. Each step is independent
+                # by construction (one scoped fix -- see architect._SYSTEM
+                # and _split_bundled_step), so starting fresh costs
+                # nothing but a few repeated reads of the target file.
+                conversation.clear()
+            run_stats_reset()
+            continue
+
+        if verdict.verdict != "PASS":
+            known_issues.append(verdict.detail)
+            known_issues = known_issues[-MAX_KNOWN_ISSUES:]
+            if asset_marker:
+                # Give the RETRY of THIS SAME asset step something concrete
+                # to act on -- see asset_retry_feedback's own declaration
+                # above for the regression this fixes. Read in the asset-
+                # generation branch, next time this step_index comes
+                # around (same step -- cleared only on PASS/redesign).
+                asset_retry_feedback = verdict.detail
+            print_labeled_markdown(f"\n[bold red]🧪 {tester.CODENAME} challenges:[/]", verdict.detail)
+            if coder_attempts_this_plan >= CODER_ATTEMPTS_PER_PLAN:
+                architect_redesigns_this_findings += 1
+                if architect_redesigns_this_findings > ARCHITECT_REDESIGNS_PER_FINDINGS:
+                    await _ensure_role(config, "gatherer")
+                    gatherer_model, _ = _role_model(config, "gatherer")
+                    console.print(f"\n[bold cyan]🔰 {scout.CODENAME} "
+                                  f"re-gathering -- the squad kept getting stuck…[/]")
+                    findings = await scout.gather(
+                        task,
+                        f"{tester.CODENAME} still challenges the implementation after repeated "
+                        f"redesigns: {verdict.detail}",
+                        model=gatherer_model, max_tokens=config["max_tokens"], root=root,
+                    )
+                    # Fresh findings may change what "done" should even mean --
+                    # re-derive the Definition of Done alongside them (NOT on
+                    # every redesign in between; see spec.define's docstring).
+                    await _ensure_role(config, "spec")
+                    spec_model, _ = _role_model(config, "spec")
+                    console.print(f"\n[bold cyan]📋 {spec.CODENAME} revising the Definition of Done…[/]")
+                    done_spec = await spec.define(task, findings, codebase_ctx, root,
+                                                   model=spec_model, max_tokens=config["max_tokens"], images=images)
+                    architect_redesigns_this_findings = 0
+                architect_feedback = (
+                    f"{tester.CODENAME} still challenges the implementation after "
+                    f"{coder_attempts_this_plan} attempt(s): {verdict.detail}"
+                )
+            elif verdict.is_runtime_error and verdict.test_output:
+                task_text = _runtime_error_task_text(task, verdict.test_output)
+            else:
+                task_text = _feedback_task_text(tester.CODENAME, verdict.detail)
+            run_stats_reset()
+            continue
+
+        print_labeled_markdown(f"\n[green]🧪 {tester.CODENAME}:[/]", verdict.detail)
+        await _ensure_role(config, "user")
+        user_model, _ = _role_model(config, "user")
+        console.print(f"\n[bold green]🛡 {user_gate.CODENAME} reviewing…[/]")
+        ruling = await (
+            user_gate.review_interactive(task, answer, verdict, root, vlm_model=vlm_model, done_spec=done_spec)
+            if interactive else
+            user_gate.review_headless(task, answer, verdict, model=user_model,
+                                       max_tokens=config["max_tokens"], done_spec=done_spec,
+                                       root=root, images=images)
+        )
+        if ruling.approved:
+            return answer
+
+        print_labeled_markdown(f"[bold yellow]🛡 {user_gate.CODENAME} requests changes:[/]", ruling.feedback)
+        known_issues.append(ruling.feedback)
+        known_issues = known_issues[-MAX_KNOWN_ISSUES:]
+        task_text = _feedback_task_text("the user", ruling.feedback)
+        run_stats_reset()
+        # A user rejection feeds back as the next cycle's coder attempt,
+        # same as a tester challenge would -- it counts toward the same
+        # CODER_ATTEMPTS_PER_PLAN budget (already incremented above), so a
+        # user who keeps rejecting the same plan still escalates to
+        # Mark2-Architect rather than looping on BleedingEdge-Coder forever.
+
+    console.print(
+        f"\n[bold red]⚠ the squad could not converge[/] on a solution "
+        f"{tester.CODENAME} and {user_gate.CODENAME} both accept, after {max_cycles} cycle(s)."
+    )
+    return (
+        f"⚠️ **Not actually completed -- {tester.CODENAME} and/or the user never fully signed off, "
+        f"after {max_cycles} cycle(s).**\n\nLast attempt's answer:\n{answer}{extra}"
+    )

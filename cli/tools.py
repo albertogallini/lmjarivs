@@ -2,8 +2,10 @@
 Coding-agent tool implementations: file I/O, shell, grep, web search.
 """
 from __future__ import annotations
-import json, os, re, subprocess, sys, threading
+import asyncio, base64, json, os, re, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
+
+from .ui import show_tool_call, show_tool_result
 
 MAX_FILE_READ  = 12000   # chars
 MAX_CMD_OUTPUT = 6000    # chars
@@ -38,11 +40,21 @@ def find_venv(root: Path) -> "Path | None":
 # ── path safety ───────────────────────────────────────────────────────────────
 
 def _safe_path(rel_or_abs: str, root: Path) -> Path:
+    # Regression: root was compared unresolved against a resolved target
+    # path — any symlinked root (e.g. macOS's /tmp -> /private/tmp) made
+    # every legitimate path look like it "escaped" the project, since
+    # "/private/tmp/x" does not start with "/tmp". Diagnosed live: a task
+    # against --root /tmp/... failed edit_file on its very first (correct)
+    # attempt with "Path escapes project root", for a file that was
+    # unambiguously inside root. Also switched the containment check from a
+    # raw string prefix (root=/tmp/foo would wrongly accept /tmp/foobar/x)
+    # to a real path-relationship check.
+    root = root.resolve()
     p = Path(rel_or_abs)
     if not p.is_absolute():
         p = root / p
     p = p.resolve()
-    if not str(p).startswith(str(root)):
+    if p != root and root not in p.parents:
         raise ValueError(f"Path escapes project root: {rel_or_abs}")
     return p
 
@@ -295,15 +307,28 @@ def run_command(command: str, cwd: Path, timeout: int = 30) -> str:
     venv = find_venv(cwd)
     if venv:
         command = f". '{venv}/bin/activate' && {command}"
+    proc = None
     try:
-        result = subprocess.run(
-            command, shell=True, capture_output=True, text=True,
-            cwd=str(cwd), timeout=timeout,
+        # Regression: subprocess.run(..., timeout=...) only kills the
+        # DIRECT child on timeout (here, the bash shell) — any GRANDCHILD
+        # it spawned (e.g. `python3 main.py` opening a blocking matplotlib
+        # plt.show() window, which never returns because nothing closes
+        # it) survives as an orphan. Diagnosed live: this kept running in
+        # the background after the tool call already reported "timed
+        # out", competing for CPU/GPU with LM Studio's own inference on
+        # this same Apple Silicon machine (shared unified memory/GPU) —
+        # producing seemingly unrelated ReadTimeouts on the NEXT, totally
+        # unconnected LLM calls, several in a row, exhausting the retry
+        # budget. start_new_session=True puts the whole command (shell +
+        # everything it spawns) in its own process group so killpg can
+        # take the ENTIRE tree out at once on timeout, not just the shell.
+        proc = subprocess.Popen(
+            command, shell=True, cwd=str(cwd),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env={**os.environ, 'TERM': 'dumb'},
-            executable='/bin/bash',
+            executable='/bin/bash', start_new_session=True,
         )
-        out = result.stdout or ""
-        err = result.stderr or ""
+        out, err = proc.communicate(timeout=timeout)
         combined = ""
         if out:
             combined += out
@@ -312,9 +337,18 @@ def run_command(command: str, cwd: Path, timeout: int = 30) -> str:
         combined = combined or "[no output]"
         if len(combined) > MAX_CMD_OUTPUT:
             combined = combined[:MAX_CMD_OUTPUT] + "\n[truncated]"
-        return combined + f"\n[exit {result.returncode}]"
+        return combined + f"\n[exit {proc.returncode}]"
     except subprocess.TimeoutExpired:
-        return f"[command timed out after {timeout}s]"
+        if proc is not None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+        return f"[command timed out after {timeout}s — process tree killed]"
     except Exception as e:
         return f"[error running command: {e}]"
 
@@ -406,6 +440,128 @@ def search_github(query: str, search_type: str = "repositories", num_results: in
     return _github_client.call_tool("search_github", {
         "query": query, "search_type": search_type, "num_results": num_results,
     })
+
+# ── view_image: let a vision-capable model actually SEE a generated image ─────
+
+# Regression this directly fixes: diagnosed live on a black-hole-simulation
+# task — the old Ultron/Vision reviewers both repeatedly ruled "no functional
+# simulation" based PURELY on text evidence (file diffs, test output), never
+# once actually looking at the plot/animation the task produced. The squad's
+# shared model (qwen/qwen3.5-9b by default) is a confirmed vision-language
+# model (LM Studio reports "type": "vlm") and the standard OpenAI image_url
+# content-block format was verified live against it — this tool lets every
+# squad role (see cli.squad) that's given it actually view what was made
+# instead of reasoning about it blind.
+VIEW_IMAGE_MARKER = "[[JARVIS_VIEW_IMAGE]]"
+
+_IMAGE_EXTS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+_GIF_EXT = ".gif"
+_VIDEO_EXTS = {".mp4", ".mov"}
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024  # cap on what's worth inlining as base64
+
+
+def is_viewable_media(path: Path) -> bool:
+    """True if view_image() can turn this file into a real image content
+    block — used by cli.jarvis_code to tell an @mentioned/pasted image
+    apart from a text file so it's attached as a multimodal block instead
+    of dumped (and likely mangled) as text."""
+    ext = path.suffix.lower()
+    return ext in _IMAGE_EXTS or ext == _GIF_EXT or ext in _VIDEO_EXTS
+
+
+def view_image(path: str, root: Path) -> str:
+    """
+    Read an image (or extract one representative frame from a GIF/video,
+    via macOS's built-in `sips` / the `ffmpeg` already used for mp4
+    animations elsewhere in this project) and return it tagged with
+    VIEW_IMAGE_MARKER. cli.agent's tool-dispatch loop recognizes that
+    marker and turns it into a real multimodal image content block
+    attached to the NEXT message, instead of a plain text tool result —
+    see its own handling for why a separate marker-based handoff is used
+    rather than returning the image data directly as this function's
+    result.
+    """
+    try:
+        full = _safe_path(path, root)
+    except ValueError as e:
+        return f"[error: {e}]"
+    if not full.is_file():
+        return f"[error: {path} does not exist]"
+
+    ext = full.suffix.lower()
+    tmp_path: Path | None = None
+    try:
+        if ext in _IMAGE_EXTS:
+            image_path, mime = full, _IMAGE_EXTS[ext]
+        elif ext == _GIF_EXT:
+            tmp_path = Path(tempfile.mktemp(suffix=".png"))
+            result = subprocess.run(
+                ["sips", "-s", "format", "png", str(full), "--out", str(tmp_path)],
+                capture_output=True, text=True, timeout=15,
+            )
+            if result.returncode != 0 or not tmp_path.exists():
+                return (f"[error: could not extract a frame from {path} "
+                        f"(sips failed): {result.stderr.strip()[:200]}]")
+            image_path, mime = tmp_path, "image/png"
+        elif ext in _VIDEO_EXTS:
+            tmp_path = Path(tempfile.mktemp(suffix=".png"))
+            result = subprocess.run(
+                ["ffmpeg", "-y", "-i", str(full), "-vframes", "1", str(tmp_path)],
+                capture_output=True, text=True, timeout=15,
+            )
+            if result.returncode != 0 or not tmp_path.exists():
+                return (f"[error: could not extract a frame from {path} "
+                        f"(ffmpeg failed): {result.stderr.strip()[-200:]}]")
+            image_path, mime = tmp_path, "image/png"
+        else:
+            return (f"[error: {path} is not a supported image/animation format "
+                     f"— use .png/.jpg/.jpeg/.webp/.gif/.mp4/.mov]")
+
+        data = image_path.read_bytes()
+        if len(data) > _MAX_IMAGE_BYTES:
+            return (f"[error: {path} is {len(data):,} bytes — too large to view "
+                     f"(max {_MAX_IMAGE_BYTES:,})]")
+        b64 = base64.b64encode(data).decode()
+        return f"{VIEW_IMAGE_MARKER}{mime}|{b64}"
+    except subprocess.TimeoutExpired:
+        return f"[error: timed out extracting a frame from {path}]"
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+
+
+PASTED_IMAGE_DIR = ".jarvis_pasted"
+
+
+def grab_clipboard_image(root: Path, subdir: str = PASTED_IMAGE_DIR) -> str | None:
+    """
+    If the system clipboard currently holds an IMAGE (not text, not a file
+    path), save it under root/subdir and return the path relative to root.
+    Returns None (silently) when there's nothing to grab — including when
+    Pillow isn't installed — so a Ctrl+V binding built on this never
+    clobbers normal text paste. Shared by cli.jarvis_code's main REPL
+    prompt and cli.user_gate's Rescue-User review prompt, so both get the
+    same "paste a screenshot" behavior.
+    """
+    try:
+        from PIL import ImageGrab
+    except ImportError:
+        return None
+    try:
+        img = ImageGrab.grabclipboard()
+    except Exception:
+        return None
+    if img is None or not hasattr(img, "save"):
+        return None  # clipboard was empty, text, or a list of file paths
+
+    paste_dir = root / subdir
+    paste_dir.mkdir(parents=True, exist_ok=True)
+    fname = f"paste_{int(time.time() * 1000)}.png"
+    try:
+        img.convert("RGB").save(paste_dir / fname, "PNG")
+    except Exception:
+        return None
+    return f"{subdir}/{fname}"
 
 # ── tool registry (OpenAI function format) ────────────────────────────────────
 
@@ -519,6 +675,23 @@ TOOLS = [
             "required": ["query"],
         },
     },
+    {
+        "name": "view_image",
+        "description": "Actually LOOK at an image, GIF, or video file this task produced (a plot, chart, "
+                        "animation, screenshot) — you are a vision-capable model and can genuinely see it, "
+                        "not just infer from code/test output whether it looks right. Use this before "
+                        "declaring a task with a specific VISUAL requirement (a chart's shape, an "
+                        "animation's appearance, matching a described look) done — saving a file and never "
+                        "looking at it is not verification. For .gif/.mp4/.mov, this shows one representative "
+                        "frame, not the whole animation.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the image/gif/video (relative to project root)"},
+            },
+            "required": ["path"],
+        },
+    },
 ]
 
 OPENAI_TOOLS = [{"type": "function", "function": t} for t in TOOLS]
@@ -544,4 +717,50 @@ def dispatch(name: str, args: dict, root: Path) -> str:
     if name == "search_github":
         return search_github(args.get("query",""), args.get("search_type","repositories"),
                              args.get("num_results", 5))
+    if name == "view_image":
+        return view_image(args.get("path",""), root)
     return f"[unknown tool: {name}]"
+
+
+async def dispatch_tool_call(tc: dict, root: Path, *, show: bool = True) -> list[dict]:
+    """
+    Dispatch one assistant tool_call and return the conversation message(s)
+    to append for it. Shared by every bounded tool-loop subagent (scout,
+    architect, tester) so the view_image multimodal special-case — the
+    result must become a real image content block, not a text tool
+    result, or the model never actually "sees" it — lives in exactly one
+    place instead of being copy-pasted (and drifting) across each of them.
+
+    Regression this fixes: diagnosed live -- Ctrl-C repeatedly failed to
+    interrupt a running task. dispatch() is plain synchronous code
+    (subprocess.Popen(...).communicate(timeout=...) for run_command,
+    blocking network calls for search_web/search_github) that used to be
+    called directly inline, on the asyncio event loop's own thread --
+    for however long that shell command or network request took (up to
+    its own timeout, e.g. 120s for a pytest run), the event loop itself
+    could not run at all, so there was no task scheduling and nothing to
+    promptly act on a SIGINT-raised KeyboardInterrupt arriving mid-call.
+    Running the actual dispatch in a worker thread (asyncio.to_thread)
+    keeps the event loop free the whole time a tool is running, so
+    Ctrl-C's cancellation reaches the awaiting task immediately instead
+    of only once the blocking call happens to return on its own.
+    """
+    name = tc["function"]["name"]
+    try:
+        args = json.loads(tc["function"].get("arguments", "{}") or "{}")
+    except Exception:
+        args = {}
+    if show:
+        show_tool_call(name, args)
+    result = await asyncio.to_thread(dispatch, name, args, root)
+    if show:
+        show_tool_result(name, result, ok=not result.startswith("["))
+    if name == "view_image" and result.startswith(VIEW_IMAGE_MARKER):
+        mime, _, b64 = result[len(VIEW_IMAGE_MARKER):].partition("|")
+        return [
+            {"role": "tool", "tool_call_id": tc["id"],
+             "content": f"[image loaded: {args.get('path', '')} — see attached]"},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}]},
+        ]
+    return [{"role": "tool", "tool_call_id": tc["id"], "content": result}]

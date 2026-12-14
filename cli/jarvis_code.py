@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """
 Jarvis Code — CLI coding agent powered by LM Studio.
-Rich rendering · streaming · prompt_toolkit input · clipboard · Ctrl-C interrupt.
+Rich rendering · streaming · prompt_toolkit input · clipboard (text + image) · Ctrl-C interrupt.
+
+Every task runs through the Jarvis squad (see cli.squad): Mark1-Gatherer
+(information gathering) → FRIDAY-Spec (Definition of Done) → Mark2-Architect
+(solution design) → BleedingEdge-Coder (implementation) → Hulkbuster-Tester
+(adversarial QA) → Rescue-User (final sign-off, you — or an AI stand-in
+when headless).
 """
 from __future__ import annotations
-import argparse, asyncio, os, re, textwrap
+import argparse, asyncio, json, os, re, sys, textwrap, time
 from pathlib import Path
 
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.formatted_text import HTML
@@ -19,7 +24,7 @@ from prompt_toolkit.patch_stdout import patch_stdout as pt_patch_stdout
 
 from .ui import (console, print_banner, print_startup, print_help,
                  show_diff, run_stats_start, run_stats_stop, emergency_reset_live)
-from .tools import preview_edit
+from .tools import preview_edit, is_viewable_media, grab_clipboard_image
 
 # ── prompt_toolkit style & bindings ──────────────────────────────────────────
 
@@ -31,7 +36,7 @@ PT_STYLE = Style.from_dict({
 
 SLASH_COMMANDS = [
     "/help", "/context", "/clear", "/reset",
-    "/model", "/tokens", "/rounds", "/copy", "/auto",
+    "/model", "/tokens", "/rounds", "/max-cycles", "/copy", "/auto", "/tester",
     "/exit", "/quit",
 ]
 
@@ -71,12 +76,18 @@ class JarvisCompleter(Completer):
                     yield Completion(cmd[len(stripped):], display=cmd)
 
 
-def _make_bindings() -> KeyBindings:
+def _make_bindings(root: Path) -> KeyBindings:
     kb = KeyBindings()
 
     @kb.add("escape", "enter")   # Alt+Enter → newline
     def _newline(event):
         event.current_buffer.insert_text("\n")
+
+    @kb.add("c-v")   # Ctrl+V → attach a clipboard IMAGE as an @mention; no-op otherwise
+    def _paste_image(event):
+        rel = grab_clipboard_image(root)
+        if rel:
+            event.current_buffer.insert_text(f"@{rel} ")
 
     return kb
 
@@ -102,11 +113,11 @@ def _toolbar(model: str, rounds: int, tokens: int,
         f"│  max_out: <b>{tokens}</b>  │  "
         f"ctx: <b>{ctx_tok:,}</b>/<b>{budget_tok:,}</b> tok  {_pct_html(pct)}  │  "
         f"{_auto_html(auto_accept)}  │  "
-        f"<i>Alt+Enter</i> newline  │  <i>Ctrl-C</i> interrupt  │  <i>/help</i> commands "
+        f"<i>Alt+Enter</i> newline  │  <i>Ctrl+V</i> paste image  │  <i>Ctrl-C</i> interrupt  │  <i>/help</i> commands "
     )
 
 
-# ── clipboard ─────────────────────────────────────────────────────────────────
+# ── clipboard (text) ──────────────────────────────────────────────────────────
 
 def _copy_to_clipboard(text: str) -> bool:
     try:
@@ -147,66 +158,91 @@ def _cache_set(full: Path, block: str) -> None:
 
 class EditGate:
     """
-    Per-session confirmation gate for edit_file/write_file, wired into
-    coding_agent.run() as confirm_edit. Shows a real diff (edit_file) or a
-    content preview (write_file on a new file) before anything is written,
-    mirroring Claude Code's default "ask before editing" behavior — jarvis-
-    code previously applied every edit immediately with no review step at
-    all. auto_accept starts False and flips permanently on for the rest of
-    the session either via /auto or by answering "a" at a prompt.
+    Per-session confirmation gate for edit_file/write_file, AND for any
+    git-mutating or destructive (rm/rmdir/mv) run_command — the only shapes
+    cli.agent ever actually routes through confirm_edit, see
+    cli.agent._is_git_mutating_command / _is_destructive_command. Shows a
+    real diff (edit_file), a content preview (write_file on a new file), or
+    the literal command (run_command) before anything happens. auto_accept
+    starts False and flips permanently on for edit_file/write_file for the
+    rest of the session either via /auto or by answering "a" at a prompt —
+    but never bypasses a destructive/git-mutating run_command, which always
+    gets its own explicit prompt (declined by default with no tty attached).
     """
 
     def __init__(self):
         self.auto_accept = False
 
     async def __call__(self, name: str, args: dict, root: Path) -> bool:
+        if name == "run_command":
+            # cli.agent only ever invokes confirm_edit for run_command when
+            # the command is git-mutating or destructive (rm/rmdir/mv) — see
+            # cli.agent._is_git_mutating_command / _is_destructive_command.
+            # Regression this specifically closes: diagnosed live —
+            # BleedingEdge-Coder ran `rm` on its own in-progress file after
+            # an edit_file safety check blocked it. A bare `self.auto_accept`
+            # bypass (as used below for ordinary edits) would still auto-
+            # approve that under -y/"always this session", defeating the
+            # point for the one case that's actually irreversible — so this
+            # always prompts regardless of auto_accept. With no tty
+            # (headless), the EOFError path declines by default, same as a
+            # human saying no.
+            return await self._confirm_command(args.get("command", ""))
+
         if self.auto_accept:
             return True
 
         path = args.get("path", "")
-
-        def _ask() -> bool:
-            if name == "edit_file":
-                preview = preview_edit(
-                    path, args.get("old_string", ""), args.get("new_string", ""),
-                    root, args.get("replace_all", False),
-                )
-                if isinstance(preview, str):
-                    # Would fail anyway (e.g. old_string not found) — let it
-                    # through so the model sees the real tool error and can
-                    # correct itself, instead of a confirmation prompt for a
-                    # change that was never going to apply.
-                    return True
-                old_content, new_content = preview
-                console.print()
-                show_diff(path, old_content, new_content)
-            else:  # write_file
-                content = args.get("content", "")
-                lines = content.splitlines()
-                console.print(f"\n[warn]New file:[/] {path}  [dim]({len(content):,} chars)[/]")
-                preview_lines = lines[:20]
-                if preview_lines:
-                    from rich.syntax import Syntax
-                    console.print(Syntax("\n".join(preview_lines), "python",
-                                          theme="monokai", line_numbers=False))
-                if len(lines) > 20:
-                    console.print(f"  [dim]… ({len(lines) - 20} more lines)[/]")
-
-            console.print()
-            answer = console.input(
-                f"  [warn]Apply this change to {path}?[/] "
-                "[dim]y = yes / n = no / a = always this session (default: y) ›[/] "
-            ).strip().lower()
-            if answer in ("a", "always"):
-                self.auto_accept = True
-                console.print("  [green]auto-accept enabled for the rest of this session[/]")
+        prompt_text = f"Apply this change to {path}?"
+        if name == "edit_file":
+            preview = preview_edit(
+                path, args.get("old_string", ""), args.get("new_string", ""),
+                root, args.get("replace_all", False),
+            )
+            if isinstance(preview, str):
                 return True
-            declined = answer in ("n", "no")
-            if declined:
-                console.print("  [yellow]declined — telling the model[/]")
-            return not declined
+            old_content, new_content = preview
+            console.print()
+            show_diff(path, old_content, new_content)
+        else:  # write_file
+            content = args.get("content", "")
+            lines = content.splitlines()
+            console.print(f"\n[warn]New file:[/] {path}  [dim]({len(content):,} chars)[/]")
+            preview_lines = lines[:20]
+            if preview_lines:
+                from rich.syntax import Syntax
+                console.print(Syntax("\n".join(preview_lines), "python",
+                                      theme="monokai", line_numbers=False))
+            if len(lines) > 20:
+                console.print(f"  [dim]… ({len(lines) - 20} more lines)[/]")
 
-        return await run_in_terminal(_ask, in_executor=True)
+        return await self._prompt(prompt_text)
+
+    async def _confirm_command(self, command: str) -> bool:
+        console.print(f"\n[warn]Command:[/] {command}")
+        return await self._prompt(f"Run this command: {command}?")
+
+    async def _prompt(self, prompt_text: str) -> bool:
+        console.print()
+        pt_session: PromptSession = PromptSession()
+        try:
+            answer = (await pt_session.prompt_async(
+                f"  {prompt_text} y = yes / n = no / a = always this session (default: y) › "
+            )).strip().lower()
+        except EOFError:
+            console.print(
+                "  [yellow]no interactive input available (non-tty stdin) — "
+                "declining; re-run with -y to auto-accept edits in headless mode[/]"
+            )
+            return False
+        if answer in ("a", "always"):
+            self.auto_accept = True
+            console.print("  [green]auto-accept enabled for the rest of this session[/]")
+            return True
+        declined = answer in ("n", "no")
+        if declined:
+            console.print("  [yellow]declined — telling the model[/]")
+        return not declined
 
 
 # ── pre-flight capability check ───────────────────────────────────────────────
@@ -246,55 +282,7 @@ def _warn_if_risky(task: str, root: Path, file_list: list[str], model: str) -> N
         console.print(f"[warn]⚠ {warning}[/]\n")
 
 
-def _resolve_single_mention_file(task: str, root: Path, file_list: list[str]) -> str | None:
-    """Resolve the first @mention in task to a file path — same candidate
-    matching as _expand_at_mentions. Returns None if there's no mention or
-    no match."""
-    for mention in _MENTION_RE.findall(task):
-        candidates = [f for f in file_list if f == mention]
-        if not candidates:
-            candidates = [f for f in file_list if f.endswith("/" + mention)]
-        if not candidates:
-            candidates = [f for f in file_list if mention.lower() in f.lower()]
-        if candidates:
-            return candidates[0]
-    return None
-
-
-async def _maybe_orchestrate(
-    task: str, root: Path, file_list: list[str], codebase_ctx: str, language: str, config: dict,
-) -> str | None:
-    """
-    Auto-route open-ended "find issues and fix them" tasks through the
-    discover-then-execute pipeline (cli.orchestrator) instead of a single
-    monolithic agent call. This exact task shape — open-ended discovery
-    conflated with execution in one agent turn — was tonight's single
-    worst-performing pattern (fabricated plans, phantom files, false success
-    declarations). Only activates when a target file is explicitly named via
-    @mention; otherwise returns None and the caller falls back to the normal
-    single-agent path unchanged.
-    """
-    from . import agent as coding_agent
-
-    if not coding_agent._DISCOVERY_TASK_RE.search(task):
-        return None
-    filename = _resolve_single_mention_file(task, root, file_list)
-    if not filename:
-        return None
-
-    from . import orchestrator
-    console.print(
-        "\n[bold cyan]▶ open-ended task detected — routing through discovery + scoped execution[/]\n"
-    )
-    _, summary = await orchestrator.orchestrate(
-        filename, root, codebase_ctx, language,
-        model=config["model"], max_tokens=config["max_tokens"],
-        max_rounds=config["max_rounds"], context_budget=config["context_budget"],
-    )
-    return summary
-
-
-# ── @mention expansion ───────────────────────────────────────────────────────
+# ── @mention expansion (text files + images) ──────────────────────────────────
 
 async def _expand_at_mentions(
     text: str,
@@ -303,21 +291,27 @@ async def _expand_at_mentions(
     context_budget: int,
     model: str,
     max_tokens: int,
-) -> str:
+) -> tuple[str, list[dict]]:
     """
-    Find @file references in *text*, read them, optionally compress with LLM,
-    and return the message with file blocks prepended.
-    Compressed summaries are cached by (path, mtime) so repeated @mentions
-    of the same unchanged file skip the LLM call.
+    Find @file references in *text*, read them, optionally compress with
+    LLM, and return (message with text file blocks prepended, image content
+    blocks for any @mentioned image/gif/video — see is_viewable_media).
+    Text blocks are cached by (path, mtime) so repeated @mentions of the
+    same unchanged file skip the LLM call; images are re-encoded each time
+    (cheap, and a pasted image's mtime is already unique per paste).
     """
+    from rich.markup import escape
+
     from . import agent as coding_agent
+    from . import tools as cli_tools
 
     mentions = _MENTION_RE.findall(text)
     if not mentions:
-        return text
+        return text, []
 
     seen: set[str] = set()
     blocks: list[str] = []
+    images: list[dict] = []
     threshold = context_budget // 2
 
     for mention in mentions:
@@ -332,11 +326,34 @@ async def _expand_at_mentions(
         if not candidates:
             candidates = [f for f in file_list if mention.lower() in f.lower()]
         if not candidates:
-            console.print(f"  [yellow]@{mention}: no matching file found[/]")
-            continue
+            # Not in the indexed file list — still try it verbatim (covers
+            # a just-pasted clipboard image, which list_all_files() never
+            # indexed since it was written after the codebase scan).
+            if (root / mention).is_file():
+                candidates = [mention]
+            else:
+                console.print(f"  [yellow]@{escape(mention)}: no matching file found[/]")
+                continue
 
         filepath = candidates[0]
         full = root / filepath
+
+        if is_viewable_media(full):
+            result = cli_tools.view_image(filepath, root)
+            if result.startswith(cli_tools.VIEW_IMAGE_MARKER):
+                mime, _, b64 = result[len(cli_tools.VIEW_IMAGE_MARKER):].partition("|")
+                images.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                console.print(f"  [dim]@{escape(filepath)}  (image attached)[/]")
+            else:
+                # Regression this fixes: view_image()'s own error strings are
+                # bracketed ("[error: ...]"), e.g. a path outside the project
+                # root -- fed straight into an f-string inside Rich markup,
+                # Rich parsed "[error: ...]" as an (invalid) style tag and
+                # silently dropped it, printing "@path: " with NOTHING after
+                # it. Diagnosed live: an @mentioned image outside the project
+                # root silently failed to attach with no visible reason why.
+                console.print(f"  [yellow]@{escape(filepath)}: {escape(result)}[/]")
+            continue
 
         # cache hit — no disk read or LLM call needed
         cached = _cache_get(full)
@@ -348,7 +365,7 @@ async def _expand_at_mentions(
         try:
             content = full.read_text(errors="replace")
         except OSError as e:
-            console.print(f"  [yellow]@{filepath}: {e}[/]")
+            console.print(f"  [yellow]@{escape(filepath)}: {escape(str(e))}[/]")
             continue
 
         # For Python files with multiple functions, inject a compact function map
@@ -359,7 +376,6 @@ async def _expand_at_mentions(
             def_lines = [(i + 1, l.rstrip()) for i, l in enumerate(lines)
                          if l.startswith("def ") or l.startswith("class ")]
             if len(def_lines) >= 3:
-                # Build a map: start_line → name, with end_line derived from next entry
                 entries = []
                 for idx, (lineno, decl) in enumerate(def_lines):
                     end = def_lines[idx + 1][0] - 1 if idx + 1 < len(def_lines) else len(lines)
@@ -393,16 +409,82 @@ async def _expand_at_mentions(
         blocks.append(block)
 
     if not blocks:
-        return text
+        return text, images
+    return "\n\n".join(blocks) + "\n\n" + text, images
 
-    return "\n\n".join(blocks) + "\n\n" + text
+
+# ── per-role model configuration ───────────────────────────────────────────────
+
+def _load_role_models(args: argparse.Namespace) -> dict:
+    """
+    Build config["role_models"] (see cli.squad.ROLE_NAMES / _role_model)
+    from --model-config (a JSON file: {"<role>": {"model": "...",
+    "context": N}, ...}, one entry per cli.squad.ROLE_NAMES role that
+    needs a DIFFERENT model than --model) and the --coder-model /
+    --coder-model-context shortcut, which -- when given -- overrides just
+    the "coder" entry (the single most common override: a separate,
+    often smaller/weaker model just for BleedingEdge-Coder, while every
+    other role keeps the squad's default vision-capable --model). The
+    shortcut wins over the file for "coder" specifically, so --coder-model
+    always does what it says regardless of what --model-config also names
+    for that role. Returns {} (the no-overrides default) when neither is
+    given -- cli.squad's per-role swap helpers are then a complete no-op.
+    """
+    from . import squad
+
+    role_models: dict = {}
+    if args.model_config:
+        path = Path(args.model_config)
+        try:
+            raw = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as e:
+            console.print(f"[bold red]Error:[/] could not read --model-config {path}: {e}")
+            raise SystemExit(1)
+        if not isinstance(raw, dict):
+            console.print(f"[bold red]Error:[/] --model-config {path} must be a JSON object "
+                           f"mapping role name -> {{\"model\": ..., \"context\": ...}} "
+                           f"(roles: {', '.join(squad.ROLE_NAMES)})")
+            raise SystemExit(1)
+        for role, entry in raw.items():
+            if role not in squad.ROLE_NAMES:
+                console.print(f"[yellow]⚠ --model-config: unknown role {role!r} (expected one of "
+                               f"{', '.join(squad.ROLE_NAMES)}) — ignored[/]")
+                continue
+            if not isinstance(entry, dict) or not entry.get("model"):
+                console.print(f"[yellow]⚠ --model-config: role {role!r} needs a "
+                               f"{{\"model\": \"...\"}} object — ignored[/]")
+                continue
+            role_models[role] = {"model": entry["model"], "context": entry.get("context"),
+                                  "base_url": entry.get("base_url"),
+                                  "start_command": entry.get("start_command"),
+                                  "download_url": entry.get("download_url"),
+                                  "health_check_url": entry.get("health_check_url")}
+
+    if args.coder_model:
+        role_models["coder"] = {"model": args.coder_model, "context": args.coder_model_context}
+
+    if getattr(args, "coder_base_url", None):
+        # A separate, externally-managed inference server just for
+        # BleedingEdge-Coder (see agent.set_endpoint_override) -- give it
+        # SOME model name even if --coder-model wasn't also passed, so
+        # _coder_overridden's "different from config['model']" check and
+        # the step-budget/no-full-plan-dump accommodations it gates still
+        # apply (a model capable enough to need this setup is still a
+        # different model than the squad's default, worth the same
+        # small-model-friendly treatment).
+        entry = role_models.get("coder", {})
+        entry["base_url"] = args.coder_base_url
+        entry.setdefault("model", args.coder_model or "coder-external")
+        role_models["coder"] = entry
+
+    return role_models
 
 
 # ── REPL ──────────────────────────────────────────────────────────────────────
 
 async def repl(args: argparse.Namespace, task_override: str | None):
     from .codebase import scan, detect_language, list_all_files
-    from . import agent as coding_agent
+    from . import squad
 
     root = Path(args.root).resolve()
     if not root.is_dir():
@@ -412,51 +494,129 @@ async def repl(args: argparse.Namespace, task_override: str | None):
     os.chdir(root)
     print_banner()
 
+    # --context is a TOKEN count — convert ONCE, here, to the character
+    # budget every internal consumer actually operates on (~4 chars/token).
+    context_budget_chars = args.context * 4
+
     with console.status("[dim]Scanning codebase…[/]", spinner="dots"):
-        codebase_ctx, _ = scan(root, max_context_chars=args.context)
+        codebase_ctx, _ = scan(root, max_context_chars=context_budget_chars)
         language = detect_language(root)
         file_list = list_all_files(root)
 
-    print_startup(root, language, len(codebase_ctx), args.context,
+    print_startup(root, language, len(codebase_ctx), context_budget_chars,
                   args.model, args.max_tokens, args.rounds)
+
+    # role_models (see cli.squad.ROLE_NAMES/_role_model) is the general
+    # per-role model configuration -- --model-config (a JSON file) and/or
+    # the --coder-model/--coder-model-context shortcut. {} (the default)
+    # means every role shares --model and cli.squad's per-role swap
+    # helpers are a complete no-op.
+    role_models = _load_role_models(args)
+
+    # Regression this directly fixes: diagnosed live -- --model <X> silently
+    # did nothing whenever LM Studio already had a DIFFERENT model loaded
+    # and happily serving requests (e.g. a prior session's qwen3.5-9b still
+    # resident). LM Studio's OpenAI-compatible endpoint does not reject a
+    # request whose "model" field doesn't match what's actually loaded; it
+    # just serves it with whatever IS loaded. agent._ensure_model_loaded
+    # already existed to prevent exactly this (and to avoid the pile-up a
+    # bare JIT-load would cause, see its own docstring) but was never
+    # actually called anywhere -- resolve and load whichever model the
+    # FIRST role used (Mark1-Gatherer) actually needs, so a --model-config
+    # that gives gatherer its own model doesn't briefly load --model first
+    # just to immediately swap it away.
+    from . import agent as coding_agent
+    initial_model, initial_context = squad._role_model(
+        {"model": args.model, "role_models": role_models}, "gatherer")
+    if initial_context is None and initial_model == args.model and args.model_context is not None:
+        # --model-context is a convenience override of --model's OWN
+        # context specifically (see its own help text) -- only applies
+        # when gatherer is actually using --model (no role_models entry
+        # of its own already decided this).
+        initial_context = args.model_context
+    if initial_context is not None:
+        # Explicit context requested -- normally this would force a fresh
+        # reload rather than _ensure_model_loaded's "already loaded, do
+        # nothing" path, since that path has no way to tell the already-
+        # resident instance was loaded with a DIFFERENT (e.g. the default,
+        # much larger) context window than what was just asked for here.
+        # BUT check first whether it's already loaded with EXACTLY this
+        # context -- regression this fixes: diagnosed live running two
+        # jarvis-code processes concurrently (two different project
+        # folders, same context override) -- both force-reloaded
+        # unconditionally, raced, and ended up with TWO separate instances
+        # of the same model loaded at once (`lms ps` showed "qwen/qwen3.5-
+        # 9b" AND "qwen/qwen3.5-9b:2"), doubling memory use for nothing.
+        # Skipping the reload when it's already correct makes concurrent
+        # same-model/same-context sessions race-free.
+        coding_agent.set_context_window_floor(initial_context)
+        if await coding_agent._loaded_model_context(initial_model) == initial_context:
+            model_ready = True
+        else:
+            with console.status(f"[dim]Loading {initial_model} with a {initial_context}-token "
+                                 f"context window…[/]", spinner="dots"):
+                model_ready = await coding_agent._reload_model(
+                    initial_model, reason="applying its configured context window")
+    else:
+        with console.status(f"[dim]Ensuring {initial_model} is loaded in LM Studio…[/]", spinner="dots"):
+            model_ready = await coding_agent._ensure_model_loaded(initial_model)
+    if not model_ready:
+        console.print(f"[bold red]⚠ Could not load {initial_model} in LM Studio[/] -- "
+                       f"check it's downloaded (`lms ls`) and LM Studio's server is running.")
+        raise SystemExit(1)
 
     config = dict(
         model=args.model, max_tokens=args.max_tokens,
-        max_rounds=args.rounds, context_budget=args.context,
+        max_rounds=args.rounds, context_budget=context_budget_chars,
+        max_cycles=args.max_cycles, vlm_model=args.vlm_model,
+        role_models=role_models,
     )
     conversation: list[dict] = []
     last_response: str = ""
     edit_gate = EditGate()
     if args.yes:
         edit_gate.auto_accept = True
+    tester_enabled = not args.no_tester
+    # Rescue-User (role 5) is the real person at this terminal when one is
+    # actually attached; --headless forces the AI stand-in even with a tty
+    # (useful for scripted/CI runs where no one should be prompted).
+    interactive = sys.stdin.isatty() and not args.headless
+
+    # Shared double-Ctrl-C-to-quit tracking — a single Ctrl-C interrupts
+    # whatever's running and returns to the prompt; a SECOND one within
+    # _INTERRUPT_QUIT_WINDOW seconds quits the whole session.
+    _INTERRUPT_QUIT_WINDOW = 2.0
+    _interrupt_count = 0
+    _interrupt_last = 0.0
+
+    def _register_interrupt() -> bool:
+        nonlocal _interrupt_count, _interrupt_last
+        now = time.monotonic()
+        if now - _interrupt_last > _INTERRUPT_QUIT_WINDOW:
+            _interrupt_count = 0
+        _interrupt_last = now
+        _interrupt_count += 1
+        return _interrupt_count >= 2
+
+    async def _run_with_squad(text_expanded: str, images: list[dict]) -> str:
+        return await squad.run_task(
+            text_expanded, codebase_ctx, root, language, conversation,
+            edit_gate, config, images=images or None, interactive=interactive,
+            tester_enabled=tester_enabled,
+        )
 
     # ── one-shot mode ─────────────────────────────────────────────────────────
     if task_override:
         try:
             _warn_if_risky(task_override, root, file_list, config["model"])
-            orchestrated = await _maybe_orchestrate(
-                task_override, root, file_list, codebase_ctx, language, config)
-            if orchestrated is not None:
-                last_response = orchestrated
-                console.print(f"\n[ai.label]Jarvis[/] (orchestration summary)\n{orchestrated}\n")
-            else:
-                task_expanded = await _expand_at_mentions(
-                    task_override, root, file_list,
-                    args.context, config["model"], config["max_tokens"],
-                )
-                last_response = await coding_agent.run(
-                    task_expanded, codebase_ctx, root, language, conversation,
-                    confirm_edit=edit_gate, **config)
-                # last_response was already live-streamed (as Markdown) by
-                # StreamPrinter inside coding_agent.run() — printing it again
-                # here would just duplicate the whole answer.
-        except asyncio.CancelledError:
-            console.print("\n[bold yellow]interrupted[/]")
+            task_expanded, images = await _expand_at_mentions(
+                task_override, root, file_list,
+                context_budget_chars, config["model"], config["max_tokens"],
+            )
+            last_response = await _run_with_squad(task_expanded, images)
+        except KeyboardInterrupt:
+            console.print("\n[bold yellow]⚡ interrupted[/]")
         except Exception as e:
-            # Regression: an exhausted-retry-budget backend error (e.g.
-            # repeated LM Studio 500/400s after a failed reload) used to
-            # propagate all the way up and crash the whole process with a
-            # raw traceback instead of just failing this one task.
             console.print(f"\n[bold red]⚠ agent error:[/] {type(e).__name__}: {e}")
         finally:
             emergency_reset_live()
@@ -468,93 +628,62 @@ async def repl(args: argparse.Namespace, task_override: str | None):
     session: PromptSession = PromptSession(
         history=FileHistory(str(history_path)),
         auto_suggest=AutoSuggestFromHistory(),
-        key_bindings=_make_bindings(),
+        key_bindings=_make_bindings(root),
         completer=completer,
         complete_while_typing=True,
         style=PT_STYLE,
         bottom_toolbar=lambda: _toolbar(
             config["model"], config["max_rounds"], config["max_tokens"],
             sum(len(str(m.get("content") or "")) for m in conversation),
-            args.context, edit_gate.auto_accept,
+            context_budget_chars, edit_gate.auto_accept,
         ),
         mouse_support=False,
     )
 
-    _task: asyncio.Task | None = None
-
     async def _run_task(text: str):
-        nonlocal last_response, _task
+        nonlocal last_response
 
-        _warn_if_risky(text, root, file_list, config["model"])
-
-        orchestrated = await _maybe_orchestrate(text, root, file_list, codebase_ctx, language, config)
-        if orchestrated is not None:
-            last_response = orchestrated
-            console.print(f"\n[ai.label]Jarvis[/] (orchestration summary)\n{orchestrated}\n")
-            return
-
-        text = await _expand_at_mentions(
-            text, root, file_list,
-            args.context, config["model"], config["max_tokens"],
-        )
-
-        def _ctx() -> int:
-            return sum(len(str(m.get("content") or "")) for m in conversation)
-
-        run_stats_start(
-            model=config["model"],
-            rounds=config["max_rounds"],
-            tokens=config["max_tokens"],
-            ctx_chars=_ctx(),
-            ctx_budget=args.context,
-        )
-
-        # Regression: a separate prompt_toolkit Application used to run here
-        # concurrently with coding_agent.run()'s own Rich Live streaming
-        # view, just to show a live "elapsed/tools" toolbar — two libraries
-        # both doing raw terminal cursor control corrupted each other's
-        # output (observed live: streamed text overlapping and overwriting
-        # the toolbar). The status footer now lives inside the agent's own
-        # Live/Group (see StreamPrinter/_status_footer in cli/ui.py), so
-        # there is only ever one system controlling the terminal here.
-        # Ctrl-C during agent execution works the same way it does at the
-        # main prompt below: no prompt_toolkit Application is running to
-        # intercept it, so the OS delivers a normal KeyboardInterrupt.
+        # Regression: this try block used to start AFTER _warn_if_risky and
+        # _expand_at_mentions -- but _expand_at_mentions can itself make an
+        # LLM call (summarizing a large @mentioned file), so a Ctrl-C landing
+        # in either of those two calls was completely uncaught, propagated
+        # all the way out of the REPL loop (nothing wraps the `await
+        # _run_task(text)` call site either), and hit main()'s outer
+        # `except KeyboardInterrupt: pass` -- silently exiting the whole
+        # process on what looked like an ordinary first Ctrl-C, instead of
+        # interrupting just this task the way the code below already does
+        # for the squad call itself. Widening the try to cover the whole
+        # function closes that gap.
         try:
+            _warn_if_risky(text, root, file_list, config["model"])
+
+            text, images = await _expand_at_mentions(
+                text, root, file_list,
+                context_budget_chars, config["model"], config["max_tokens"],
+            )
+
+            def _ctx() -> int:
+                return sum(len(str(m.get("content") or "")) for m in conversation)
+
+            run_stats_start(
+                model=config["model"],
+                rounds=config["max_rounds"],
+                tokens=config["max_tokens"],
+                ctx_chars=_ctx(),
+                ctx_budget=context_budget_chars,
+            )
+
             with pt_patch_stdout(raw=True):
-                _task = asyncio.ensure_future(
-                    coding_agent.run(text, codebase_ctx, root, language,
-                                     conversation, confirm_edit=edit_gate, **config)
-                )
-                try:
-                    last_response = await _task
-                    # already live-streamed as Markdown — don't print again
-                except KeyboardInterrupt:
-                    _task.cancel()
-                    try:
-                        await _task
-                    except asyncio.CancelledError:
-                        pass
-                    console.print("\n[bold yellow]⚡ interrupted[/]\n")
-                except Exception as e:
-                    # Regression: an exhausted-retry-budget backend error
-                    # (e.g. repeated LM Studio 500/400s after a failed
-                    # reload) used to propagate uncaught all the way up and
-                    # crash the whole process with a raw traceback, instead
-                    # of just failing this one task and returning to the
-                    # prompt like any other error should.
-                    console.print(f"\n[bold red]⚠ agent error:[/] {type(e).__name__}: {e}\n")
-        except asyncio.CancelledError:
-            console.print("\n[bold yellow]⚡ interrupted[/]\n")
+                last_response = await _run_with_squad(text, images)
+        except KeyboardInterrupt:
+            if _register_interrupt():
+                console.print("\n[dim]bye.[/]")
+                raise SystemExit(0)
+            console.print("\n[bold yellow]⚡ interrupted[/] [dim](Ctrl-C again to quit)[/]\n")
+        except Exception as e:
+            console.print(f"\n[bold red]⚠ agent error:[/] {type(e).__name__}: {e}\n")
         finally:
-            _task = None
             run_stats_stop()
-            # Regression: Ctrl-C or an uncaught exception mid-generation
-            # skips every normal return path inside coding_agent.run(), so
-            # its Rich Live view never gets closed — left open, it keeps the
-            # cursor hidden and stdout routed through its own capture, so
-            # the NEXT prompt below renders invisibly even though input
-            # still works, making the session look silently frozen.
             emergency_reset_live()
 
     while True:
@@ -562,8 +691,10 @@ async def repl(args: argparse.Namespace, task_override: str | None):
             prompt_tokens = [("class:prompt", "🤖 ❯ ")]
             raw = await session.prompt_async(prompt_tokens)
         except KeyboardInterrupt:
-            if _task and not _task.done():
-                _task.cancel()
+            if _register_interrupt():
+                console.print("[dim]bye.[/]")
+                break
+            console.print("[dim](Ctrl-C again to quit)[/]")
             continue
         except EOFError:
             console.print("[dim]bye.[/]")
@@ -578,7 +709,17 @@ async def repl(args: argparse.Namespace, task_override: str | None):
             from .tools import run_command
             cmd = text[1:].strip()
             console.print(f"[dim]$ {cmd}[/]")
-            console.print(run_command(cmd, root, timeout=60))
+            # run_command blocks synchronously for up to 60s and sat outside
+            # any KeyboardInterrupt handling -- same uncaught-Ctrl-C gap as
+            # _run_task used to have, just for a shell command instead of an
+            # agent task.
+            try:
+                console.print(run_command(cmd, root, timeout=60))
+            except KeyboardInterrupt:
+                if _register_interrupt():
+                    console.print("\n[dim]bye.[/]")
+                    break
+                console.print("\n[bold yellow]⚡ interrupted[/] [dim](Ctrl-C again to quit)[/]\n")
             continue
 
         # ── slash commands ────────────────────────────────────────────────
@@ -600,7 +741,7 @@ async def repl(args: argparse.Namespace, task_override: str | None):
 
         if low[0] == "/reset":
             with console.status("[dim]re-scanning…[/]", spinner="dots"):
-                codebase_ctx, _ = scan(root, max_context_chars=args.context)
+                codebase_ctx, _ = scan(root, max_context_chars=context_budget_chars)
                 language = detect_language(root)
                 file_list[:] = list_all_files(root)
                 completer._files = file_list
@@ -616,7 +757,8 @@ async def repl(args: argparse.Namespace, task_override: str | None):
             total = sum(len(str(m)) for m in conversation)
             console.print(f"  codebase context  {len(codebase_ctx):,} chars")
             console.print(f"  conversation      {total:,} chars  ({len(conversation)} messages)")
-            console.print(f"  budget            {args.context:,} chars")
+            console.print(f"  budget            {args.context:,} tok  "
+                          f"({context_budget_chars:,} chars)")
             continue
 
         if low[0] == "/copy":
@@ -649,11 +791,25 @@ async def repl(args: argparse.Namespace, task_override: str | None):
                 console.print("[yellow]  usage: /rounds N[/]")
             continue
 
+        if low[0] == "/max-cycles" and len(low) > 1:
+            try:
+                config["max_cycles"] = int(low[1])
+                console.print(f"[green]  max_cycles → {config['max_cycles']}[/]")
+            except ValueError:
+                console.print("[yellow]  usage: /max-cycles N[/]")
+            continue
+
         if low[0] == "/auto":
             edit_gate.auto_accept = not edit_gate.auto_accept
             state = "enabled — edits apply without asking" if edit_gate.auto_accept \
                 else "disabled — edits ask for confirmation again"
             console.print(f"[green]  auto-accept {state}[/]")
+            continue
+
+        if low[0] == "/tester":
+            tester_enabled = not tester_enabled
+            state = "enabled" if tester_enabled else "disabled"
+            console.print(f"[green]  Hulkbuster-Tester/Rescue-User squad review {state}[/]")
             continue
 
         # ── send to agent ─────────────────────────────────────────────────
@@ -665,30 +821,128 @@ async def repl(args: argparse.Namespace, task_override: str | None):
 def main():
     parser = argparse.ArgumentParser(
         prog="jarvis-code",
-        description="Jarvis Code — AI coding agent powered by LM Studio",
+        description="Jarvis Code — AI coding agent squad powered by LM Studio",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent("""
         Examples:
           jarvis-code                               # interactive REPL
           jarvis-code "add unit tests"              # one-shot task
           jarvis-code --context 16000 "refactor X"
-          jarvis-code --model deepseek-coder --rounds 32 "fix failing tests"
+          jarvis-code --model qwen/qwen3.5-9b --rounds 32 "fix failing tests"
         """),
     )
     parser.add_argument("task", nargs="?", default=None,
                         help="Task (omit for interactive REPL)")
     parser.add_argument("--root", default=".",
                         help="Project root (default: current dir)")
-    parser.add_argument("--model", default="deepseek-r1-distill-qwen-14b",
-                        metavar="MODEL")
-    parser.add_argument("--context", type=int, default=24000, metavar="N",
-                        help="Context budget in chars (default 24000)")
+    parser.add_argument("--model", default="qwen/qwen3.5-9b",
+                        metavar="MODEL", help="Model for every squad role (Mark1-Gatherer, "
+                        "FRIDAY-Spec, Mark2-Architect, Hulkbuster-Tester, Rescue-User) — and for "
+                        "BleedingEdge-Coder too, unless --coder-model gives it a separate model. "
+                        "Should be vision-capable (every other role may need to view images via "
+                        "view_image); with no --coder-model, this is the whole squad's one shared "
+                        "model and there's never a model swap.")
+    parser.add_argument("--context", type=int, default=9000, metavar="N",
+                        help="Context budget in tokens (default 9000)")
     parser.add_argument("--max-tokens", type=int, default=8192, metavar="N",
                         help="Max output tokens per LLM call (default 8192)")
     parser.add_argument("--rounds", type=int, default=25, metavar="N",
                         help="Max agent iterations per task (default 25)")
     parser.add_argument("-y", "--yes", action="store_true",
                         help="Auto-accept file edits without confirmation (default: ask)")
+    parser.add_argument("--no-tester", action="store_true",
+                        help="Disable the Hulkbuster-Tester/Rescue-User squad review (default: enabled)")
+    parser.add_argument("--headless", action="store_true",
+                        help="Force Rescue-User's AI stand-in even with a real terminal attached "
+                        "(default: auto-detected from stdin — no human prompt in scripted/CI runs)")
+    parser.add_argument("--max-cycles", type=int, default=10, metavar="N",
+                        help="Max full squad cycles (Architect→Coder→Tester→User) before giving up "
+                        "honestly instead of looping forever (default 10)")
+    parser.add_argument("--vlm-model", default="moondream-2b-2025-04-14",
+                        metavar="MODEL", help="Small vision-language model Rescue-User uses to "
+                        "caption a screenshot you paste (Ctrl+V) as feedback (default "
+                        "moondream-2b-2025-04-14)")
+    parser.add_argument("--model-context", type=int, default=None, metavar="N",
+                        help="Override the LM Studio model's own loaded context window, in tokens "
+                        "(default: a safe floor tuned for typical local models, usually larger than "
+                        "this). Lower this for a model whose actual per-token memory cost is much "
+                        "higher than usual (e.g. a large MoE) if the default floor drives memory too "
+                        "high during real generation — diagnosed live needing this for a 128-expert "
+                        "MoE that got OS-killed at the default floor but ran stably at 8192. Only "
+                        "affects this run's model; every other model keeps the default floor.")
+    parser.add_argument("--coder-model", default=None, metavar="MODEL",
+                        help="Use a DIFFERENT model just for BleedingEdge-Coder than --model (used "
+                        "by every other role: Mark1-Gatherer, FRIDAY-Spec, Mark2-Architect, "
+                        "Hulkbuster-Tester, Rescue-User). Only one of the two is EVER loaded in LM "
+                        "Studio at a time -- cli.squad swaps models (full unload, then load) around "
+                        "every BleedingEdge-Coder call, so --model should be the vision-capable "
+                        "model (every other role may need to view images) and --coder-model can be a "
+                        "code-focused model with no vision support (jarvis automatically strips "
+                        "images and retries if it has none). Default: unset, meaning the whole squad "
+                        "shares --model and no swap ever happens (today's behavior, zero overhead).")
+    parser.add_argument("--coder-model-context", type=int, default=16384, metavar="N",
+                        help="Context window, in tokens, for --coder-model specifically (default "
+                        "16384). Ignored unless --coder-model is set. --model's own context window is "
+                        "never constrained by this -- it keeps using its normal (usually much wider) "
+                        "default floor, restored on every swap back to it.")
+    parser.add_argument("--coder-base-url", default=None, metavar="URL",
+                        help="Send BleedingEdge-Coder's requests to this OpenAI-compatible "
+                        "/chat/completions URL instead of LM Studio's managed endpoint -- for a model "
+                        "that needs flags lms load doesn't expose (e.g. the raw llama-server binary with "
+                        "-cmoe/--lazy-mode/--load-mode mmap, needed for a large sparse-MoE model's real "
+                        "low-memory mode). WITHOUT also giving --model-config a \"start_command\" for "
+                        "the coder role (see --model-config), jarvis assumes this server is already "
+                        "running, managed entirely by YOU -- it will NOT start, stop, unload, or health-"
+                        "check it, and cannot enforce the one-model-at-a-time rule for it: running it "
+                        "alongside LM Studio's own resident model for the other roles risks severe page-"
+                        "cache thrashing on a memory-constrained machine (diagnosed live: a 2048-token "
+                        "prompt took 2.5+ hours at 0.23 tokens/sec instead of crashing outright) -- make "
+                        "sure nothing else is loaded in LM Studio while this server is in use, or use "
+                        "--model-config's \"start_command\" instead so jarvis manages this properly. "
+                        "Combine with --coder-model to also name the model (for logging/the small-model "
+                        "step-budget accommodations) -- otherwise a placeholder name is used.")
+    parser.add_argument("--model-config", default=None, metavar="PATH",
+                        help="JSON file giving EACH squad role its own model: "
+                        "{\"<role>\": {\"model\": \"...\", \"context\": N, \"base_url\": \"...\", "
+                        "\"start_command\": [...], \"download_url\": \"...\", \"health_check_url\": "
+                        "\"...\"}, ...} with role one of gatherer, spec, architect, coder, tester, user, "
+                        "artist, animator (see cli.squad.ROLE_NAMES) -- \"context\" is optional (omit "
+                        "for that model's own default/unconstrained context). \"base_url\" is optional "
+                        "(see --coder-base-url) -- a role with one sends its requests to that externally-"
+                        "managed server instead of LM Studio. \"start_command\" (a JSON array of argv "
+                        "strings, e.g. the raw llama-server binary + its -m/-cmoe/--lazy-mode/--port "
+                        "flags) is optional and ONLY meaningful alongside \"base_url\": when given, "
+                        "jarvis fully manages that server's lifecycle -- `lms unload --all` then spawning "
+                        "it before this role's first turn, and terminating it before any OTHER role's "
+                        "model loads -- enforcing the SAME one-model-at-a-time guarantee as every LM-"
+                        "Studio-managed swap (never resident alongside LM Studio's own model). Without "
+                        "\"start_command\", a \"base_url\" role is assumed already running and managed "
+                        "by you -- see --coder-base-url's own warning about that case. \"download_url\" "
+                        "is optional -- if the role's own .gguf file (named in \"start_command\") is "
+                        "missing on disk, jarvis fetches it from this URL (resumable) before spawning, "
+                        "instead of failing with a bare \"no such file\". \"health_check_url\" tells "
+                        "jarvis which URL to poll to decide the server is ready -- REQUIRED for a role "
+                        "whose server isn't llama-server (the default readiness check guesses an "
+                        "llama-server-shaped sibling endpoint from \"base_url\", which does not hold for "
+                        "a different engine). The \"artist\"/\"animator\" roles (Mark42-Artist/"
+                        "EDITH-Animator -- optional, situational image/video generation driven by "
+                        "Mark2-Architect's own plan, see cli.architect.parse_asset_marker) are the "
+                        "common case needing all of this: they run NOT llama-server but stable-"
+                        "diffusion.cpp's `sd-server` binary (llama.cpp's own sibling project for "
+                        "GGUF-quantized diffusion image/video models -- LM Studio has no support for "
+                        "these at all), with \"base_url\" as the SERVER ROOT (e.g. "
+                        "\"http://127.0.0.1:8090\", not a specific endpoint) and \"health_check_url\" "
+                        "pointed at its \"/sdcpp/v1/capabilities\" endpoint, e.g.: "
+                        "{\"artist\": {\"model\": \"flux1-schnell\", \"base_url\": "
+                        "\"http://127.0.0.1:8090\", \"start_command\": [\"/path/to/sd-server\", \"-m\", "
+                        "\"/path/to/flux1-schnell-q4.gguf\", \"--port\", \"8090\"], \"health_check_url\": "
+                        "\"http://127.0.0.1:8090/sdcpp/v1/capabilities\"}}. Any role not listed keeps "
+                        "--model. --coder-model/--coder-model-context/--coder-base-url, when also given, "
+                        "override just the \"coder\" entry from this file. Only ONE model -- LM-Studio-"
+                        "managed OR an externally-managed role's own server -- is EVER resident at a "
+                        "time regardless of how many roles are configured differently -- every role-to-"
+                        "role transition between LM-Studio-managed models that actually changes the "
+                        "needed model does a full unload-then-load first.")
 
     args = parser.parse_args()
     try:

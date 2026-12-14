@@ -65,6 +65,59 @@ class TestCtxChars:
         large = [{"role": "tool", "content": "a" * 1000}]
         assert _ctx_chars(large) > _ctx_chars(small)
 
+    def test_attached_image_does_not_count_its_real_base64_payload(self):
+        """
+        Regression: diagnosed live -- a single ~1.7MB reference PNG,
+        base64-encoded (~2.3MB of text) and attached as an image_url
+        content block, got counted via json.dumps(m) as if every one of
+        those ~2.3M characters were real TEXT context -- the footer
+        reported "923%" of a 65,536-token budget for a task whose actual
+        text context was nearly empty. A vision model's real per-image
+        token cost is roughly FIXED, not proportional to the raw base64
+        string length, so the literal payload must not be counted.
+        """
+        huge_b64 = "x" * 2_000_000  # stand-in for a real multi-MB image payload
+        msgs = [{"role": "user", "content": [
+            {"type": "text", "text": "compare this to the reference"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{huge_b64}"}},
+        ]}]
+        assert _ctx_chars(msgs) < 10_000  # nowhere near the 2M+ raw payload size
+
+    def test_attached_image_still_contributes_a_flat_nonzero_estimate(self):
+        """An attached image must still count for SOMETHING (a vision
+        model does spend real tokens on it) -- just not its literal byte
+        length."""
+        from cli.agent import _IMAGE_CTX_CHAR_ESTIMATE
+
+        text_only = [{"role": "user", "content": [
+            {"type": "text", "text": "hello"},
+        ]}]
+        with_image = [{"role": "user", "content": [
+            {"type": "text", "text": "hello"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+        ]}]
+        assert _ctx_chars(with_image) - _ctx_chars(text_only) == _IMAGE_CTX_CHAR_ESTIMATE
+
+    def test_multiple_images_each_contribute_the_flat_estimate(self):
+        from cli.agent import _IMAGE_CTX_CHAR_ESTIMATE
+
+        msgs = [{"role": "user", "content": [
+            {"type": "text", "text": "compare these"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "a" * 500_000}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "b" * 500_000}},
+        ]}]
+        chars = _ctx_chars(msgs)
+        assert chars < 10_000
+        assert chars >= 2 * _IMAGE_CTX_CHAR_ESTIMATE
+
+    def test_list_content_without_images_matches_plain_json_dumps(self):
+        """Non-image list content (no image_url blocks) must still be
+        counted accurately, same as before this fix."""
+        msgs = [{"role": "user", "content": [
+            {"type": "text", "text": "just plain text blocks, no images here at all"},
+        ]}]
+        assert _ctx_chars(msgs) > 20  # real content, not collapsed to near-zero
+
 
 # ── _elide_old_tool_results ───────────────────────────────────────────────────
 

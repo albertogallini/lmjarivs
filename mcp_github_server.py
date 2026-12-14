@@ -26,8 +26,8 @@ FETCH_TIMEOUT = 10
 
 
 def _load_dotenv(path: Path) -> None:
-    """Minimal .env loader — mirrors mcp_manager.py's loader. Never
-    overrides a var already set in the real environment."""
+    """Minimal .env loader. Never overrides a var already set in the real
+    environment."""
     if not path.exists():
         return
     for line in path.read_text().splitlines():

@@ -54,6 +54,21 @@ def run_stats_stop() -> None:
     _stats["running"] = False
 
 
+def run_stats_reset() -> None:
+    """
+    Reset ONLY the per-attempt counters (elapsed time, tool count, stall
+    count) — leaves model/rounds/tokens/ctx_budget untouched. Used between
+    retry iterations of the SAME task (see cli.squad's BleedingEdge-Coder-fix/
+    Hulkbuster-Tester-review cascade) so the footer reflects THIS attempt, not
+    a cumulative total across every iteration.
+    Regression: diagnosed live — a task that took several internal retries
+    (each its own crash/reload, its own round budget) showed one single,
+    ever-growing "253m 1s / 28 tools" figure, making a normal multi-
+    iteration convergence look exactly like one endless stuck loop.
+    """
+    _stats.update(start=_time.time(), tools=0, stalls=0)
+
+
 def run_stats_running() -> bool:
     return _stats["running"]
 
@@ -84,6 +99,22 @@ def run_stats_update_ctx(ctx_chars: int) -> None:
     """Called once per round from the agent loop so the live status footer's
     context-usage figure stays current, not frozen at the task's start."""
     _stats["ctx_chars"] = ctx_chars
+
+
+def run_stats_update_model(model: str) -> None:
+    """
+    Called alongside run_stats_update_ctx, once per round, so the footer's
+    model name stays current too -- previously set ONCE, in run_stats_start,
+    at the very beginning of a whole squad task, and never touched again.
+
+    Regression this fixes: diagnosed live -- a squad run with BleedingEdge-
+    Coder routed to its own model (e.g. a separate --coder-model, or an
+    externally-managed server via set_endpoint_override) kept showing the
+    SQUAD'S DEFAULT model in the footer even while the coder's own,
+    different model was the one actually generating -- looking like the
+    role-swap never happened, when it had.
+    """
+    _stats["model"] = model
 
 
 def _status_footer() -> Text:
@@ -192,6 +223,27 @@ def show_tool_result(name: str, result: str, ok: bool = True):
     console.print(f"     [dim]╰[/] [{style}]{'✓' if ok else '✗'}[/] [dim]{preview}[/]")
 
 
+def print_labeled_markdown(label_markup: str, body: str):
+    """
+    Print a short Rich-markup label (e.g. "[bold red]🧪 Hulkbuster-Tester
+    challenges:[/]") followed by `body` rendered as real Markdown rather
+    than raw text.
+
+    Regression this fixes: cli.squad's own verdict/feedback prints (a
+    model's CHALLENGE/PASS detail, Rescue-User's requested-changes
+    feedback) used to embed that text directly in an f-string passed to
+    console.print -- Rich only understands its OWN "[style]...[/]"
+    markup there, not Markdown syntax, so any "**bold**"/"`code`" the
+    model's own text happened to use printed with the literal asterisks/
+    backticks still in it. Two discrete print calls (never one combined
+    line) because Markdown is a block-level renderable -- it cannot be
+    interpolated into the middle of a styled Text the way a plain string
+    can.
+    """
+    console.print(label_markup)
+    console.print(Markdown(body))
+
+
 def _fmt_args(args: dict) -> str:
     parts = []
     for k, v in args.items():
@@ -242,6 +294,7 @@ class StreamPrinter:
     def __init__(self):
         self._content_buf = ""
         self._reasoning_buf = ""
+        self._reasoning_printed = False  # has any reasoning token been streamed to real scrollback this round?
         self._tool_name: str | None = None
         self._stall = False
         self._started = False
@@ -291,18 +344,32 @@ class StreamPrinter:
             return Text(f"⚙ preparing {name}…", style="dim cyan",
                         no_wrap=True, overflow="ellipsis", end="")
         if self._reasoning_buf:
-            # Collapse to one line and keep only the tail so this reads as a
-            # live "thinking…" status, not a scrolling chain-of-thought dump.
-            collapsed = " ".join(self._reasoning_buf.split())
-            snippet = self._fit_one_line("💭 ", collapsed)
-            # no_wrap+overflow is a defensive second layer on top of the
-            # width-aware truncation above — if the console is resized or
-            # an emoji's display width is measured differently than
-            # expected, this guarantees a hard crop instead of a wrap that
-            # would push into (and corrupt) the toolbar's row.
+            # Only the CURRENT, still-incomplete line (since the last
+            # newline or forced line-break — see write_reasoning) ever
+            # lives here: bounded to roughly one console width, never the
+            # whole ever-growing reasoning text, so this stays cheap no
+            # matter how long the round runs.
+            snippet = self._fit_one_line("💭 ", self._reasoning_buf)
             return Text(f"💭 {snippet}", style="dim italic",
                         no_wrap=True, overflow="ellipsis", end="")
-        return Text("", end="")
+        if self._reasoning_printed:
+            # Between lines: the previous line just flushed to real
+            # scrollback and nothing is buffered for the next one yet.
+            return Text("💭 thinking…", style="dim italic",
+                        no_wrap=True, overflow="ellipsis", end="")
+        # Regression: diagnosed live -- a slow backend (e.g. a large model
+        # on an externally-managed server, see cli.agent.
+        # set_endpoint_override) can spend minutes on prompt processing
+        # before the FIRST token (content, reasoning, or even a tool-call
+        # name) ever arrives. Until now this fell all the way through to
+        # blank text, which — with nothing else visibly changing except
+        # the footer's small elapsed-time figure — reads as a frozen/stuck
+        # session rather than a slow-but-working one. A standing "waiting"
+        # line here means SOMETHING is always on screen the moment
+        # begin_round() clears the previous round's preview, right up
+        # until the first real token replaces it.
+        return Text("⏳ waiting for a response…", style="dim",
+                    no_wrap=True, overflow="ellipsis", end="")
 
     def _render(self):
         # Single Group = single Live = single system controlling the
@@ -322,9 +389,53 @@ class StreamPrinter:
         self._content_buf += token
 
     def write_reasoning(self, token: str):
+        """
+        Stream reasoning ("thinking") as real, permanent terminal
+        scrollback -- flushing one discrete console.print() per COMPLETE
+        line, not per token.
+
+        Regression this fixes (two iterations deep):
+          1. ORIGINAL design: a "thinking" status collapsed the WHOLE
+             accumulated reasoning buffer to one tail-truncated line,
+             re-joined and re-truncated from scratch on every Live
+             refresh (8/sec) -- the user could only ever read the last
+             ~100 chars, with everything before that gone the instant it
+             updated again, and the repeated whole-buffer reprocessing
+             was real work competing for the GIL with the asyncio loop
+             noticing Ctrl-C.
+          2. FIRST attempted fix: called console.print() once per TOKEN,
+             with end="", while the Live view was simultaneously
+             redrawing its own region below. Diagnosed live: this is NOT
+             a supported usage pattern -- Rich's Live supports occasional
+             DISCRETE, newline-terminated prints interleaved with its own
+             region (already relied on by show_tool_call/show_tool_result
+             and _flush_to_scrollback), but calling it many times a
+             second with incomplete, non-newline-terminated fragments
+             desynced its cursor bookkeeping and corrupted the terminal
+             into a trail of blank "ghost" rows instead of visible text.
+          This version only ever calls console.print() for a COMPLETE
+          line (ending in "\\n", or forced once the still-incomplete
+          fragment has grown past one console width -- so a model that
+          never emits an explicit newline in its reasoning still gets
+          wrapped into real lines instead of growing a single buffer
+          without bound for the whole round). The still-incomplete tail
+          lives in self._reasoning_buf, shown live (bounded to ~one
+          console width -- see _render_main) until IT, too, completes.
+        """
         if not self._started:
             self.start()
+        self._reasoning_printed = True
         self._reasoning_buf += token
+        wrap_at = max(console.width - 4, 20)
+        while True:
+            if "\n" in self._reasoning_buf:
+                line, self._reasoning_buf = self._reasoning_buf.split("\n", 1)
+            elif len(self._reasoning_buf) > wrap_at:
+                line, self._reasoning_buf = self._reasoning_buf, ""
+            else:
+                break
+            if line.strip():
+                self._live.console.print(Markdown(line), style="dim italic")
 
     def write_tool_call_name(self, name: str):
         if not name:
@@ -356,17 +467,60 @@ class StreamPrinter:
 
     def begin_round(self):
         """
-        Clear this round's transient preview (reasoning/tool-name/content)
-        while keeping the Live — and its status footer — open and visible.
-        Call at the start of every new LLM call within the same task so a
-        stale "preparing X…"/"💭 …" from the PREVIOUS round never lingers,
-        without tearing the Live down and recreating it every round (which
-        would make the footer flicker away and reappear each time).
+        Flush the PREVIOUS round's reasoning/content preview to permanent
+        scrollback (dim grey — see _flush_to_scrollback) before clearing it
+        for the next round, then clear this round's transient preview
+        (reasoning/tool-name/content) while keeping the Live — and its
+        status footer — open and visible. Call at the start of every new
+        LLM call within the same task so a stale "preparing X…"/"💭 …" from
+        the PREVIOUS round never lingers, without tearing the Live down and
+        recreating it every round (which would make the footer flicker
+        away and reappear each time).
+
+        Regression this fixes: a tool-calling round's streamed narration/
+        reasoning used to be purely transient — visible live while
+        generating, then silently wiped by the NEXT begin_round() with no
+        trace left anywhere, so there was no way to scroll back and see
+        what the model actually said for any round except the very last
+        one (handled separately by finish()). Only the final round (which
+        has no subsequent begin_round() call before finish() runs) is
+        exempt — that one keeps getting its full-color Markdown render from
+        finish(), not a dim duplicate here.
         """
+        self._flush_to_scrollback()
         self._content_buf = ""
         self._reasoning_buf = ""
+        self._reasoning_printed = False
         self._tool_name = None
         self._stall = False
+
+    def _flush_to_scrollback(self):
+        """
+        Flush whatever's left of the CURRENT, still-incomplete reasoning
+        line (write_reasoning already printed every earlier COMPLETE
+        line to real scrollback as it arrived — this just catches the
+        trailing fragment that hadn't hit a newline/wrap boundary yet)
+        and permanently print this round's buffered FINAL-ANSWER content
+        preview in dim grey, above the still-open Live region (Rich's
+        Live routes a console.print made while it's active to real
+        scrollback, the same mechanism show_tool_call/show_tool_result
+        already rely on) — see begin_round()'s docstring for why this
+        exists. The content flush is skipped for a round that stalled
+        (flag_stall): that buffer is a repetition/rambling artifact, not
+        something worth preserving — reasoning already streamed for a
+        stalled round stays in scrollback as-is (it can't be
+        un-printed), it just gets nothing appended after it.
+        """
+        if self._live is None:
+            return
+        if self._reasoning_buf.strip():
+            self._live.console.print(Markdown(self._reasoning_buf), style="dim italic")
+        self._reasoning_buf = ""
+        if self._stall:
+            return
+        text = self._content_buf.strip()
+        if text:
+            self._live.console.print(Markdown(text), style="dim")
 
     def flag_stall(self):
         """
@@ -382,11 +536,19 @@ class StreamPrinter:
         global _active_printer
         result = self._content_buf
         if self._live:
+            if self._reasoning_buf.strip():
+                self._live.console.print(Markdown(self._reasoning_buf), style="dim italic")
+            self._reasoning_buf = ""
             if self._content_buf:
                 self._live.update(Markdown(self._content_buf, code_theme="monokai"))
             else:
-                # Reasoning-only or tool-call-only round — nothing here is
-                # the definitive output, so leave no permanent trace.
+                # Reasoning-only or tool-call-only FINAL round — this isn't
+                # the definitive output, so it doesn't get the full-color
+                # Markdown render above. It would otherwise vanish with no
+                # trace: unlike every other round, there's no subsequent
+                # begin_round() left to flush it to scrollback (see that
+                # method's docstring for the general case this mirrors).
+                self._flush_to_scrollback()
                 self._live.update(Text(""))
             self._live.__exit__(None, None, None)
             self._live = None
@@ -484,9 +646,32 @@ HELP_MD = """
 | `/model NAME` | Switch model |
 | `/tokens N` | Set max output tokens |
 | `/rounds N` | Set max iterations |
+| `/max-cycles N` | Set max full squad cycles before giving up honestly (default 10) |
 | `/copy` | Copy last response to clipboard |
 | `/auto` | Toggle auto-accept for file edits |
+| `/tester` | Toggle the Hulkbuster-Tester/Rescue-User squad review (default: on) |
 | `/exit` `/quit` | Exit |
+
+## The Squad
+Every task runs through six subagents, each named for an Iron Man suit or AI:
+**Mark1-Gatherer** gathers outside information (Google/GitHub) if the task needs it; **FRIDAY-Spec**
+turns the task + Gatherer's findings into a short, falsifiable Definition of Done — *before* anyone
+designs or writes anything — so the Tester and you both judge the result against the same checklist
+instead of each re-reading the raw request; **Mark2-Architect** turns the task + findings + that
+Definition of Done + the real codebase into a concrete plan; **BleedingEdge-Coder** implements it (the
+actual file edits/commands); **Hulkbuster-Tester** independently re-checks what actually happened —
+real file diffs, real test output, the Definition of Done, and (since every role shares one multimodal
+model) can look at an image or search the web/GitHub when the evidence alone can't settle a dispute;
+**Rescue-User** is you, giving final sign-off against that same checklist (or, headless, an AI
+stand-in capped to one round of pushback) — and can paste a screenshot (Ctrl+V) as feedback, captioned
+by a small vision model. A challenge or rejection bounces feedback back exactly one stage —
+Rescue-User → Hulkbuster-Tester → BleedingEdge-Coder → Mark2-Architect → Mark1-Gatherer (which also
+redrafts the Definition of Done) — until both the Tester and the user are satisfied, or the squad
+exhausts `--max-cycles` cycles (default 10, `/max-cycles N` to change). When the budget runs out,
+Rescue-User gets one final look first (including launching the app for real, for a standalone GUI
+script) — approving despite the Tester overrides it, and rejecting WITH feedback earns one bonus round
+of cycles to actually act on it, rather than that feedback being discarded. Skipped for plain questions
+(nothing to verify) and disableable with `/tester` or `--no-tester`.
 
 ## Edit confirmation
 Every `edit_file`/`write_file` shows a diff (or content preview for a new
@@ -502,6 +687,7 @@ Pass `-y` / `--yes` on the command line to skip confirmation from the start.
 |-----|--------|
 | **Enter** | Send message |
 | **Alt+Enter** | Newline (multiline) |
+| **Ctrl+V** | Paste an image from the clipboard (attaches as `@path`) |
 | **↑ / ↓** | History |
 | **Ctrl+C** | Interrupt current task |
 | **Ctrl+D** | Exit |

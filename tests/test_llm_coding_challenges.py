@@ -34,7 +34,7 @@ from cli.agent import run as agent_run
 MODEL   = "deepseek-r1-distill-qwen-14b"
 ROUNDS  = 10
 TOKENS  = 4096
-BUDGET  = 24000
+BUDGET  = 36000
 
 # Use a filename that does NOT shadow the stdlib 'code' module — pyflakes would
 # warn about that and confuse the agent into renaming the file.

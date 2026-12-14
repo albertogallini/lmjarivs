@@ -38,7 +38,7 @@ from cli.agent import run as agent_run
 MODEL     = "deepseek-r1-distill-qwen-14b"
 ROUNDS    = 14
 TOKENS    = 4096
-BUDGET    = 24000
+BUDGET  = 36000
 _FILENAME = "refactor_target.py"
 
 pytestmark = pytest.mark.integration

@@ -309,3 +309,50 @@ class TestPreviewEdit:
             "a.py", "return 1", "return 2", proj)
         edit_file("a.py", "return 1", "return 2", proj)
         assert f.read_text() == new_content
+
+
+class TestSafePathSymlinkRoot:
+    """
+    Regression: _safe_path compared a RESOLVED target path against an
+    UNRESOLVED root — any symlinked root (e.g. macOS's /tmp ->
+    /private/tmp) made every legitimate path look like it "escaped" the
+    project, since "/private/tmp/x" does not start with "/tmp". Diagnosed
+    live: a task against --root /tmp/... failed edit_file on its first,
+    entirely correct attempt with "Path escapes project root: calc.py".
+    """
+
+    def test_edit_file_works_through_a_symlinked_root(self, tmp_path):
+        real_dir = tmp_path / "real_project"
+        real_dir.mkdir()
+        symlink_root = tmp_path / "symlinked_project"
+        symlink_root.symlink_to(real_dir)
+
+        (real_dir / "a.py").write_text("x = 1\n")
+
+        # root passed UNRESOLVED, through the symlink — this is exactly
+        # what broke before the fix.
+        result = edit_file("a.py", "x = 1", "x = 2", symlink_root)
+        assert "edited" in result or "error" not in result.lower(), result
+        assert (real_dir / "a.py").read_text() == "x = 2\n"
+
+    def test_still_rejects_a_genuine_path_traversal(self, tmp_path):
+        root = tmp_path / "project"
+        root.mkdir()
+        (tmp_path / "outside.py").write_text("secret = 1\n")
+
+        result = edit_file("../outside.py", "secret = 1", "secret = 2", root)
+        assert "error" in result.lower() and "escapes project root" in result.lower()
+        # the file outside root must be untouched
+        assert (tmp_path / "outside.py").read_text() == "secret = 1\n"
+
+    def test_prefix_collision_is_not_mistaken_for_containment(self, tmp_path):
+        """A root like /tmp/foo must not accept a path under /tmp/foobar —
+        the old raw string-prefix check would have wrongly allowed this."""
+        root = tmp_path / "foo"
+        root.mkdir()
+        sibling = tmp_path / "foobar"
+        sibling.mkdir()
+        (sibling / "x.py").write_text("y = 1\n")
+
+        result = edit_file(str(sibling / "x.py"), "y = 1", "y = 2", root)
+        assert "error" in result.lower() and "escapes project root" in result.lower()

@@ -22,6 +22,19 @@ KEY_FILES    = {'readme.md', 'readme.rst', 'readme.txt',
 MAX_KEY_SIZE = 4000   # chars per key file
 MAX_TREE_FILES = 300
 
+# Regression: diagnosed live -- list_all_files() reused IGNORE_EXTS
+# (correct for scan(), which builds TEXT context for the LLM's system
+# prompt and rightly has no use for an image's bytes there), but
+# list_all_files() actually feeds cli.jarvis_code.JarvisCompleter's
+# @mention file picker -- where a reference image/gif/video the user
+# wants to attach (see cli.tools.is_viewable_media) is exactly as
+# "pickable" as any text file. Reusing IGNORE_EXTS meant typing "@" and
+# the start of an image's filename showed NO completions at all; the
+# only way to attach one was typing the exact full filename from memory
+# with zero autocomplete help. Excluding only genuinely irrelevant binary
+# noise (not anything is_viewable_media can actually attach) fixes this.
+_LIST_IGNORE_EXTS = IGNORE_EXTS - {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.mov'}
+
 
 def scan(root: str | Path, max_context_chars: int = 8000) -> tuple[str, dict[str, str]]:
     """
@@ -88,7 +101,7 @@ def list_all_files(root: str | Path, max_files: int = 500) -> list[str]:
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS and not d.startswith('.'))
         rel_dir = Path(dirpath).relative_to(root)
         for fname in sorted(filenames):
-            if Path(fname).suffix.lower() in IGNORE_EXTS:
+            if Path(fname).suffix.lower() in _LIST_IGNORE_EXTS:
                 continue
             rel = rel_dir / fname
             files.append(str(rel))
