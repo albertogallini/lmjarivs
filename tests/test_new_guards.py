@@ -3002,6 +3002,81 @@ class TestLooksRepetitive:
                 f"false-positived on legitimate list at: ...{buf[-60:]!r}"
 
 
+class TestLooksStructurallyRepetitive:
+    """
+    Regression this directly fixes: diagnosed live -- Hulkbuster-Tester's
+    CHALLENGE verdict for a generated win-screen asset degenerated into
+    "The text is 250 pixels from the top, but the halo is 20 pixels from
+    the top. The text is 260 pixels from the top, but the halo is 10
+    pixels from the top. ..." and kept going, apparently forever -- the
+    call was only stopped by hand after 13+ hours (there is deliberately
+    no read timeout, see cli.agent._stream_llm's own regression comment).
+    _looks_repetitive's exact-substring tail/window check never fired
+    because the actual numbers were different on every single occurrence,
+    even though the surrounding sentence template was identical almost
+    every time. _looks_structurally_repetitive normalizes digit runs away
+    first so a template repeated with only its numbers changing becomes
+    an exact match the same cheap underlying check already catches.
+    """
+
+    def test_detects_the_exact_diagnosed_pattern(self):
+        from cli.agent import _looks_structurally_repetitive
+        text = (
+            "The text is 250 pixels from the top, but the halo is 20 pixels from the top. "
+            "The text is 260 pixels from the top, but the halo is 10 pixels from the top. "
+            "The text is 400 pixels from the top, but the halo is 10 pixels from the bottom. "
+            "The text is 450 pixels from the top, but the halo is 60 pixels from the bottom. "
+            "The text is 500 pixels from the top, but the halo is 100 pixels from the bottom. "
+        )
+        assert _looks_structurally_repetitive(text) is True
+
+    def test_plain_exact_repetition_is_still_caught(self):
+        """Digit-collapsing is additive -- a template with no numbers at
+        all that repeats verbatim must still be caught, same as
+        _looks_repetitive alone already catches it (at this function's own
+        larger default tail_len=60, enough repeats are needed to fill a
+        window -- the call site also runs plain _looks_repetitive
+        independently, so this isn't relied on alone for short repeats)."""
+        from cli.agent import _looks_structurally_repetitive
+        phrase = "I'll create a README.md file for documentation. "
+        text = "Now let me set things up. " + phrase * 6
+        assert _looks_structurally_repetitive(text) is True
+
+    def test_short_buffer_not_flagged(self):
+        from cli.agent import _looks_structurally_repetitive
+        assert _looks_structurally_repetitive("short") is False
+
+    def test_no_repetition_in_normal_text(self):
+        from cli.agent import _looks_structurally_repetitive
+        text = (
+            "I'll read the file first to understand its structure. Then "
+            "I'll identify the function that needs fixing and apply a "
+            "targeted edit using edit_file, making sure to copy the exact "
+            "text verbatim from what I just read so the patch applies "
+            "cleanly without corrupting anything else in the file."
+        )
+        assert _looks_structurally_repetitive(text) is False
+
+    def test_legitimate_numbered_list_with_distinct_items_not_flagged(self):
+        """A list where each item's surrounding text genuinely differs
+        (not just its numbers) must not be flagged purely because every
+        line happens to contain a number -- checked streaming, since the
+        false positive this guards against only shows up mid-generation."""
+        from cli.agent import _looks_structurally_repetitive
+        text = (
+            "Here are this quarter's results:\n\n"
+            "1. Revenue grew by 12 percent compared to last year.\n"
+            "2. Headcount increased from 40 to 55 engineers.\n"
+            "3. Customer churn dropped to 3 percent, the lowest on record.\n"
+            "4. Average deal size rose to $18000 per contract.\n"
+        )
+        buf = ""
+        for ch in text:
+            buf += ch
+            assert not _looks_structurally_repetitive(buf), \
+                f"false-positived on legitimate list at: ...{buf[-60:]!r}"
+
+
 class TestEmergencyResetLive:
     """
     Regression: Ctrl-C or an uncaught exception mid-generation skips every
@@ -3339,10 +3414,10 @@ class TestExternalServerLifecycle:
         guesses an llama-server-shaped sibling endpoint from `base_url`
         (strip "/chat/completions", append "/models") -- this does NOT
         hold for a role on a completely different external engine (e.g.
-        stable-diffusion.cpp's sd-server, used by Mark42-Artist/
-        EDITH-Animator -- see cli.artist/cli.animator), whose own
-        readiness endpoint has a different shape entirely. An explicit
-        health_check_url must be polled VERBATIM instead of guessed.
+        stable-diffusion.cpp's sd-server, used by Mark42-Artist -- see
+        cli.artist), whose own readiness endpoint has a different shape
+        entirely. An explicit health_check_url must be polled VERBATIM
+        instead of guessed.
         """
         from cli import agent as coding_agent
 
@@ -3442,19 +3517,32 @@ class TestExternalServerLifecycle:
         (adaptively, see maybe_stop_external_server/_safe_to_skip_teardown)
         consider freeing the external server's memory before `lms load`
         brings in the next model -- the other half of the one-model-at-a-
-        time guarantee."""
+        time guarantee. The lookup (and this whole consideration) only
+        happens when a server could actually be resident -- see cli.agent.
+        ensure_role_model's own guard, added alongside _lm_studio_model_
+        size_mb (tests/test_agent_role_model_swap.py) so the common case
+        of no external server configured at all never pays for an `lms ls
+        --json` subprocess call it has no use for."""
         from cli import agent as coding_agent
+
+        class FakeExternalProc:
+            returncode = None
+        coding_agent._external_server_proc = FakeExternalProc()
 
         stop_calls = []
 
-        async def fake_maybe_stop():
+        async def fake_maybe_stop(incoming_model_estimate_mb=coding_agent._TYPICAL_OTHER_MODEL_ESTIMATE_MB):
             stop_calls.append(True)
 
         async def fake_currently_loaded():
             return {"qwen/qwen3.5-9b"}
 
+        async def fake_size(model):
+            return None  # unknown -- falls back to the generic estimate, not under test here
+
         monkeypatch.setattr(coding_agent, "maybe_stop_external_server", fake_maybe_stop)
         monkeypatch.setattr(coding_agent, "_currently_loaded_models", fake_currently_loaded)
+        monkeypatch.setattr(coding_agent, "_lm_studio_model_size_mb", fake_size)
 
         asyncio.run(coding_agent.ensure_role_model("qwen/qwen3.5-9b", None))
 
@@ -3666,12 +3754,12 @@ class TestSlotCachePersistence:
 
     def test_flags_are_not_injected_for_a_different_binary(self):
         """Regression: diagnosed live -- these are llama-server-specific
-        CLI flags. Once OTHER externally-managed roles (Mark42-Artist/
-        EDITH-Animator, see cli.artist/cli.animator) started reusing this
-        same lifecycle machinery for a completely different binary
-        (sd-server, for image/video generation), blindly injecting
-        llama-server's own flags risked an outright refusal to start on
-        an unrecognized argument, not just a harmless no-op."""
+        CLI flags. Once OTHER externally-managed roles (Mark42-Artist,
+        see cli.artist) started reusing this same lifecycle machinery
+        for a completely different binary (sd-server, for image
+        generation), blindly injecting llama-server's own flags risked
+        an outright refusal to start on an unrecognized argument, not
+        just a harmless no-op."""
         from cli import agent as coding_agent
 
         cmd = coding_agent._ensure_slot_cache_flags(
@@ -4101,6 +4189,44 @@ class TestAdaptiveMemoryCheck:
         assert coding_agent._gguf_size_mb_from_command(
             ["llama-server", "-m", "/no/such/model.gguf"]) is None
 
+    def test_expand_gguf_shards_fills_in_missing_siblings(self):
+        from cli import agent as coding_agent
+        assert coding_agent._expand_gguf_shards(
+            ["/a/model-00001-of-00002.gguf"]
+        ) == ["/a/model-00001-of-00002.gguf", "/a/model-00002-of-00002.gguf"]
+
+    def test_expand_gguf_shards_leaves_non_sharded_paths_alone(self):
+        from cli import agent as coding_agent
+        assert coding_agent._expand_gguf_shards(["/a/model.gguf"]) == ["/a/model.gguf"]
+
+    def test_expand_gguf_shards_dedupes_already_named_siblings(self):
+        from cli import agent as coding_agent
+        assert coding_agent._expand_gguf_shards(
+            ["/a/x-00001-of-00002.gguf", "/a/x-00002-of-00002.gguf"]
+        ) == ["/a/x-00001-of-00002.gguf", "/a/x-00002-of-00002.gguf"]
+
+    def test_gguf_memory_estimate_mb_sums_sibling_shards_not_named_in_command(self, tmp_path):
+        from cli import agent as coding_agent
+
+        shard1 = tmp_path / "model-00001-of-00002.gguf"
+        shard2 = tmp_path / "model-00002-of-00002.gguf"
+        shard1.write_bytes(b"x" * (5 * 1024 * 1024))
+        shard2.write_bytes(b"x" * (7 * 1024 * 1024))
+
+        command = ["llama-server", "-m", str(shard1)]
+        # The naive single-path estimate undercounts by only seeing shard 1.
+        assert coding_agent._gguf_size_mb_from_command(command) == 5
+        # The shard-aware estimate accounts for both files on disk.
+        assert coding_agent._gguf_memory_estimate_mb(command) == 12
+
+    def test_gguf_memory_estimate_mb_none_when_sibling_shard_missing(self, tmp_path):
+        from cli import agent as coding_agent
+
+        shard1 = tmp_path / "model-00001-of-00002.gguf"
+        shard1.write_bytes(b"x" * (5 * 1024 * 1024))
+        command = ["llama-server", "-m", str(shard1)]
+        assert coding_agent._gguf_memory_estimate_mb(command) is None
+
     def test_external_server_ctx_tokens_from_command_dash_c(self):
         from cli import agent as coding_agent
         assert coding_agent._external_server_ctx_tokens_from_command(
@@ -4198,7 +4324,7 @@ class TestAdaptiveMemoryCheck:
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
         monkeypatch.setattr(coding_agent, "_start_external_server_process", fake_start_process)
-        monkeypatch.setattr(coding_agent, "_gguf_size_mb_from_command", lambda cmd: 1000)
+        monkeypatch.setattr(coding_agent, "_gguf_memory_estimate_mb", lambda cmd: 1000)
         monkeypatch.setattr(coding_agent, "_safe_to_skip_teardown", lambda est: _async_true())
         monkeypatch.setattr(coding_agent, "ensure_model_files_downloaded",
                              lambda *a, **kw: _async_true())
@@ -4227,7 +4353,7 @@ class TestAdaptiveMemoryCheck:
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
         monkeypatch.setattr(coding_agent, "_start_external_server_process", fake_start_process)
-        monkeypatch.setattr(coding_agent, "_gguf_size_mb_from_command", lambda cmd: 15000)
+        monkeypatch.setattr(coding_agent, "_gguf_memory_estimate_mb", lambda cmd: 15000)
         monkeypatch.setattr(coding_agent, "_safe_to_skip_teardown", lambda est: _async_false())
         monkeypatch.setattr(coding_agent, "ensure_model_files_downloaded",
                              lambda *a, **kw: _async_true())

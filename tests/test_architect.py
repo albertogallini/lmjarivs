@@ -395,32 +395,22 @@ class TestParseSteps:
 class TestParseAssetMarker:
     """
     architect.parse_asset_marker -- Mark2-Architect can mark a step as
-    needing GENERATED GAME ART (an image/video asset) instead of code,
-    see _SYSTEM's "GENERATED GAME ART" section. cli.squad.run_task checks
+    needing GENERATED GAME ART (an image asset) instead of code, see
+    _SYSTEM's "GENERATED GAME ART" section. cli.squad.run_task checks
     this before its existing BleedingEdge-Coder routing.
     """
 
-    def test_generate_image_marker_parses_kind_and_brief(self):
+    def test_generate_image_marker_parses_brief(self):
         result = architect.parse_asset_marker(
             "[GENERATE-IMAGE: pixel-art knight sprite, 64x64, transparent background]")
-        assert result == ("image", "pixel-art knight sprite, 64x64, transparent background", None)
-
-    def test_generate_video_marker_with_source_parses_all_three_fields(self):
-        result = architect.parse_asset_marker(
-            "[GENERATE-VIDEO: idle breathing animation, source=assets/knight.png]")
-        assert result == ("video", "idle breathing animation", "assets/knight.png")
-
-    def test_generate_video_marker_without_source_is_text_to_video(self):
-        result = architect.parse_asset_marker(
-            "[GENERATE-VIDEO: a cat walking through a rainy alley]")
-        assert result == ("video", "a cat walking through a rainy alley", None)
+        assert result == "pixel-art knight sprite, 64x64, transparent background"
 
     def test_marker_embedded_within_surrounding_step_prose_still_parses(self):
         step = ("We need new art for the player character.\n"
                 "[GENERATE-IMAGE: pixel-art knight, front-facing idle pose]\n"
                 "Save it for the next step to load.")
         result = architect.parse_asset_marker(step)
-        assert result == ("image", "pixel-art knight, front-facing idle pose", None)
+        assert result == "pixel-art knight, front-facing idle pose"
 
     def test_a_normal_code_step_returns_none(self):
         step = "Modify draw_event_horizon() in main.py to draw a thick photon ring."
@@ -428,13 +418,13 @@ class TestParseAssetMarker:
 
     def test_case_insensitive_marker_keyword(self):
         result = architect.parse_asset_marker("[generate-image: a background texture]")
-        assert result == ("image", "a background texture", None)
+        assert result == "a background texture"
 
     def test_a_step_that_loads_a_generated_asset_is_not_mistaken_for_a_marker(self):
         """A plain code step that merely MENTIONS an asset file (loading
         it, not producing it) must not be mistaken for an asset-
-        generation step -- only the literal [GENERATE-IMAGE:/
-        GENERATE-VIDEO:] marker syntax counts."""
+        generation step -- only the literal [GENERATE-IMAGE:] marker
+        syntax counts."""
         step = "Load assets/knight.png in main.py and blit it at the player's position."
         assert architect.parse_asset_marker(step) is None
 
@@ -453,16 +443,8 @@ class TestParseAssetMarker:
             " • Size: ~60x15 pixels (vertical orientation for up/down movement)\n"
             " • Background: Transparent"
         )
-        kind, brief, source = architect.parse_asset_marker(step)
-        assert kind == "image"
-        assert source is None
+        brief = architect.parse_asset_marker(step)
         assert "spaceship" in brief and "cyan/blue" in brief
-
-    def test_prose_fallback_recognizes_animate_as_video(self):
-        step = "Animate the knight sprite into a short idle-breathing clip."
-        result = architect.parse_asset_marker(step)
-        assert result is not None
-        assert result[0] == "video"
 
     def test_prose_fallback_does_not_fire_on_a_real_code_step(self):
         """A code step whose title happens to use one of the fallback's
@@ -480,3 +462,120 @@ class TestParseAssetMarker:
             " • Implement two-player local controls"
         )
         assert architect.parse_asset_marker(step) is None
+
+    def test_prose_fallback_tolerates_a_stray_leading_colon(self):
+        """Regression this directly fixes: diagnosed live (Qwen4-35B-A3B
+        coder, a Pong-with-spaceship-sprites task) -- a bundled-line split
+        (see _split_bundled_step) left a stray leading colon on each
+        resulting line (": Generate ball sprite (circular with reflection/
+        shine)"), and the fallback's old prefix class only tolerated plain
+        whitespace -- the step silently routed to BleedingEdge-Coder
+        instead of Mark42-Artist despite being an unambiguous, correctly-
+        specified asset brief. The returned brief itself must also have
+        the stray colon stripped, not passed verbatim into the image
+        prompt."""
+        step = ": Generate ball sprite (circular with reflection/shine)"
+        brief = architect.parse_asset_marker(step)
+        assert brief == "Generate ball sprite (circular with reflection/shine)"
+
+
+class TestSplitBundledStepRecognizesAssetVerbs:
+    """
+    Regression this directly fixes: diagnosed live -- Mark2-Architect
+    bundled two independent asset-generation lines ("Generate ball
+    sprite..." / "Generate left spaceship sprite...") into ONE step
+    instead of giving each its own STEP marker. _split_bundled_step's old
+    verb whitelist (Fix/Add/Remove/Change/Draw/Update/Implement/Make/
+    Ensure/Replace) didn't include "Generate" (or Create/Produce/Design/
+    Animate), AND its old mandatory trailing "-"/":" separator didn't
+    match either line (each ends in a bare parenthetical, no separator at
+    all) -- so the step never split, and parse_asset_marker saw one
+    confused two-sprite brief instead of two separate, correctly-routed
+    per-sprite asset steps.
+    """
+
+    def test_bundled_generate_lines_split_into_separate_steps(self):
+        plan = (
+            "STEP 1: Generate ball sprite (circular with reflection/shine)\n"
+            "Generate left spaceship sprite (retro-futuristic, facing right)\n"
+            "STEP 2: Create main.py with the full game loop.\n"
+        )
+        steps = architect.parse_steps(plan)
+        assert steps == [
+            "Generate ball sprite (circular with reflection/shine)",
+            "Generate left spaceship sprite (retro-futuristic, facing right)",
+            "Create main.py with the full game loop.",
+        ]
+
+    def test_each_split_line_independently_routes_as_its_own_asset_step(self):
+        """End-to-end of the actual live bug: after splitting, EACH line
+        must independently be recognized by parse_asset_marker with its
+        own correct brief -- not just split as plain text."""
+        results = [
+            architect.parse_asset_marker(s)
+            for s in architect._split_bundled_step(
+                ": Generate ball sprite (circular with reflection/shine)\n"
+                ": Generate left spaceship sprite (retro-futuristic, facing right)"
+            )
+        ]
+        assert results == [
+            "Generate ball sprite (circular with reflection/shine)",
+            "Generate left spaceship sprite (retro-futuristic, facing right)",
+        ]
+
+
+class TestSystemPromptRequiresAnActualProgramStep:
+    """
+    Prompt-text-only change, not otherwise testable as logic -- diagnosed
+    live: a real Pong-challenge plan spent its ENTIRE step budget (2 of 2
+    steps) generating sprite art and never included a step that actually
+    wrote the game loop/physics/rendering -- every individual step
+    succeeded, so the squad declared the (nonexistent) game "done". This
+    confirms the explicit instruction telling Architect a plan is only
+    complete once it actually builds the real program is present, so an
+    accidental revert of this specific wording would be caught.
+    """
+
+    def test_system_prompt_requires_a_real_program_building_step(self):
+        assert "ONLY COMPLETE IF IT ACTUALLY BUILDS THE THING ASKED FOR" in architect._SYSTEM
+        assert "Generating pixels is never the deliverable by itself" in architect._SYSTEM
+
+
+class TestSystemPromptExplicitNoAssetsOverridesInference:
+    """
+    Prompt-text-only change, not otherwise testable as logic -- diagnosed
+    live: a task explicitly said "use plain pygame rectangles for the
+    player and blocks, no external image assets needed", but Mark2-
+    Architect's own "distinct named entities need real sprite art"
+    inference still planned GENERATE-IMAGE steps for both -- which then
+    hard-failed every retry (no "artist" entry configured in this
+    project's model config) and burned the whole cycle budget on
+    something no amount of retrying could ever fix. Confirms the explicit
+    carve-out that an explicit "use plain shapes/no images" instruction
+    in the task wins outright over the inference, so an accidental
+    revert of this wording would be caught.
+    """
+
+    def test_system_prompt_lets_an_explicit_task_instruction_skip_inference(self):
+        assert "that explicit\ninstruction WINS outright" in architect._SYSTEM
+        assert "no amount of retrying could ever fix" in architect._SYSTEM
+
+
+class TestSystemPromptExplainsGeneratedSpriteSizing:
+    """
+    Prompt-text-only change, not otherwise testable as logic -- diagnosed
+    live: Mark42-Artist deliberately generates sprites at a larger working
+    resolution than any "NxN" mentioned in the brief (for generation
+    quality -- see cli.artist._generation_size_from_brief), but neither
+    Architect nor Hulkbuster-Tester knew that, so a redesigned plan asked
+    for a literal "32x32 pixel ball sprite" and Tester then CHALLENGEd the
+    (correctly, intentionally larger) result for not being exactly 32x32
+    -- an unwinnable, self-inflicted loop. Confirms both halves of the
+    fix: Architect is told to add an explicit pygame.transform.smoothscale
+    resize in the CODE step that loads the asset, and Tester is told not
+    to reject an asset-generation step over raw pixel dimensions.
+    """
+
+    def test_architect_is_told_to_resize_at_load_time(self):
+        assert "NOT NECESSARILY AT THE EXACT PIXEL SIZE" in architect._SYSTEM
+        assert "pygame.transform.smoothscale" in architect._SYSTEM

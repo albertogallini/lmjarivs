@@ -31,26 +31,22 @@ the old single Jarvis/Ultron/Vision loop.
                           giving final sign-off, also against the
                           Definition of Done when given.
 
-Two FURTHER roles exist but are deliberately NOT part of the fixed
-pipeline above -- they only run when a specific step actually needs them:
+One FURTHER role exists but is deliberately NOT part of the fixed
+pipeline above -- it only runs when a specific step actually needs it:
   Mark42-Artist       -- generates a game-art image (sprite, background,
                           texture) from a text brief. Runs ONLY when
                           Mark2-Architect marks a step "[GENERATE-IMAGE:
                           ...]" (see architect.parse_asset_marker), or the
                           user asks for art directly.
-  EDITH-Animator      -- generates/animates video from a text brief,
-                          optionally given an existing image to animate
-                          (image-to-video). Runs ONLY when a step is
-                          marked "[GENERATE-VIDEO: ...]".
-Both talk to an externally-managed stable-diffusion.cpp `sd-server`
-process (see cli.artist/cli.animator's own module docstrings for why this
-is architecturally a different kind of model than every other role's
-chat/vision LLM, and why that's NOT an LM-Studio-vs-raw-llama.cpp choice
-the way BleedingEdge-Coder's own external-server option is) -- same
-externally-managed-server lifecycle every other external role already
-uses (see _ensure_role below), same one-model-at-a-time guarantee.
+Talks to an externally-managed stable-diffusion.cpp `sd-server` process
+(see cli.artist's own module docstring for why this is architecturally a
+different kind of model than every other role's chat/vision LLM, and why
+that's NOT an LM-Studio-vs-raw-llama.cpp choice the way BleedingEdge-
+Coder's own external-server option is) -- same externally-managed-server
+lifecycle every other external role already uses (see _ensure_role
+below), same one-model-at-a-time guarantee.
 
-Each of the six roles above (and the two situational ones) can be configured to run on its OWN model --
+Each of the six roles above (and the situational one) can be configured to run on its OWN model --
 see cli.jarvis_code's --model-config (a JSON file mapping role name ->
 {"model": ..., "context": ...}) and the --coder-model/--coder-model-context
 shortcut for the single most common override. config["role_models"] holds
@@ -109,17 +105,17 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import agent as coding_agent
-from . import animator, architect, artist, coder, scout, spec, tester, user_gate
+from . import architect, artist, coder, scout, spec, tester, user_gate
 from .ui import console, print_labeled_markdown, run_stats_reset
 
-# The eight squad roles a model can be independently assigned to -- see
+# The seven squad roles a model can be independently assigned to -- see
 # cli.jarvis_code's --model-config. Keys into config["role_models"].
-# "artist"/"animator" are the two situational, non-pipeline roles (see
-# this module's own docstring) -- included here so they get the SAME
-# externally-managed-server lifecycle machinery (_role_base_url/
-# _role_start_command/_ensure_role, all already generic over any role
-# string) as every other role, at zero extra cost.
-ROLE_NAMES = ("gatherer", "spec", "architect", "coder", "tester", "user", "artist", "animator")
+# "artist" is the one situational, non-pipeline role (see this module's
+# own docstring) -- included here so it gets the SAME externally-managed-
+# server lifecycle machinery (_role_base_url/_role_start_command/
+# _ensure_role, all already generic over any role string) as every other
+# role, at zero extra cost.
+ROLE_NAMES = ("gatherer", "spec", "architect", "coder", "tester", "user", "artist")
 
 # Internal escalation tuning -- deliberately small and NOT CLI-exposed, so
 # each hop in the backward cascade stays a small, bounded step rather than
@@ -203,13 +199,45 @@ def _role_health_check_url(config: dict, role: str) -> str | None:
     field) agent.ensure_external_server polls to decide `role`'s server
     is ready, overriding the default llama-server-shaped guess (see that
     function's own docstring) -- REQUIRED for any external role whose
-    server isn't llama-server (e.g. Mark42-Artist/EDITH-Animator's
-    sd-server, see cli.artist/cli.animator); the Coder's own config needs
-    no change (None keeps today's default behavior)."""
+    server isn't llama-server (e.g. Mark42-Artist's sd-server, see
+    cli.artist); the Coder's own config needs no change (None keeps
+    today's default behavior)."""
     return (config.get("role_models") or {}).get(role, {}).get("health_check_url")
 
 
-async def _ensure_role(config: dict, role: str) -> None:
+def _role_generation_params(config: dict, role: str) -> dict | None:
+    """Model-specific sampling parameters (see cli.jarvis_code's
+    --model-config "generation_params" field), merged into
+    cli.artist.generate's request -- e.g. a Turbo model's fixed sigma
+    schedule and CFG value: {"custom_sigmas": [...], "guidance":
+    {"txt_cfg": 1.0}}. None (the common case) means the role's own
+    hardcoded default (see cli.artist._DEFAULT_SAMPLE_STEPS) is used
+    unmodified."""
+    return (config.get("role_models") or {}).get(role, {}).get("generation_params")
+
+
+def _role_native_alpha(config: dict, role: str) -> bool:
+    """True iff `role` (see cli.jarvis_code's --model-config "native_alpha"
+    field) is configured as genuinely supporting real alpha-channel output
+    (e.g. Qwen-Image-2.1) -- switches cli.artist.generate from the
+    chroma-key background-removal workaround to the model's own native
+    transparency, see cli.artist.generate's own docstring. False (the
+    common case, and every model that doesn't document this support, e.g.
+    FLUX) keeps the chroma-key path."""
+    return bool((config.get("role_models") or {}).get(role, {}).get("native_alpha"))
+
+
+def _role_interactive_play(config: dict, role: str) -> bool:
+    """True iff `role` (see cli.jarvis_code's --model-config
+    "interactive_play" field) is configured to actually PLAY a final-step
+    pygame program (press keys/move the mouse, see cli.user_gate.
+    play_and_report) rather than only passively watching it run. False
+    (the common case, and every project that hasn't opted in) keeps
+    today's passive-screenshot-only behavior unchanged."""
+    return bool((config.get("role_models") or {}).get(role, {}).get("interactive_play"))
+
+
+async def _ensure_role(config: dict, role: str) -> str:
     """
     Ensure the model configured for `role` (see cli.jarvis_code's
     --model-config / --coder-model flags) is the ONLY model resident
@@ -242,6 +270,27 @@ async def _ensure_role(config: dict, role: str) -> None:
     that server is assumed already running, managed entirely outside
     jarvis (useful for manual testing), and the user is responsible for
     not also having an LM-Studio model loaded while it's in use.
+
+    Returns the model name actually ensured for `role` -- identical to
+    `_role_model(config, role)[0]`. Pulled out as its own return value
+    (rather than making every caller re-derive it) purely so the two
+    coder-role call sites don't need a separate _role_model() lookup
+    right after calling this.
+
+    Deliberately does NOT second-guess whether there's currently enough
+    free memory to load an externally-managed role's own model before
+    even trying -- diagnosed live: a naive "free RAM >= model's raw .gguf
+    file size" pre-check is the wrong mental model for a start_command
+    that uses mmap'd/lazy loading (see ensure_external_server's own
+    "--load-mode mmap --lazy-mode on" usage), since those weight pages
+    are file-backed and OS-reclaimable, not required to be ~100%
+    resident. The REAL risk this guards against -- TWO full models
+    resident at once (this role's external server AND whatever's already
+    loaded elsewhere) -- is already handled by ensure_external_server's
+    own agent._safe_to_skip_teardown check right before it starts the
+    process, using a real measured size estimate (agent.
+    _gguf_memory_estimate_mb, which accounts for multi-part GGUF shards)
+    and tearing the other side down first whenever headroom is tight.
     """
     base_url = _role_base_url(config, role)
     start_command = _role_start_command(config, role)
@@ -253,12 +302,13 @@ async def _ensure_role(config: dict, role: str) -> None:
                 download_url=_role_download_url(config, role),
                 health_check_url=_role_health_check_url(config, role),
             )
-        return
+        return _role_model(config, role)[0]
     await coding_agent.maybe_stop_external_server()
     if not _has_role_overrides(config):
-        return
+        return config["model"]
     model, context = _role_model(config, role)
     await coding_agent.ensure_role_model(model, context)
+    return model
 
 
 def _coder_overridden(config: dict) -> bool:
@@ -285,6 +335,54 @@ def _steps_cap(config: dict) -> int:
     single-shared-model case.
     """
     return architect._MAX_STEPS * 2 if _coder_overridden(config) else architect._MAX_STEPS
+
+
+def _pure_asset_plan(done_spec: str) -> str | None:
+    """
+    If FRIDAY-Spec's own Definition of Done already names a SINGLE
+    generated image as the task's entire output -- using Mark2-Architect's
+    own literal `[GENERATE-IMAGE: ...]` bracket syntax, per spec.py's
+    prompt -- build that one-step plan directly and skip Mark2-Architect's
+    design() call entirely.
+
+    Why this is safe: Architect's planning machinery (task decomposition,
+    step budgeting, deciding code-vs-asset per step) has nothing left to
+    contribute when the WHOLE deliverable already is that one named asset
+    and nothing else -- running a full LLM round just to re-arrive at the
+    identical single step FRIDAY-Spec already named is pure overhead (and,
+    per the user's own observation watching this live, real wall-clock
+    time: ~1-2 minutes on a small local model for zero actual decision).
+
+    Deliberately conservative: only fires when EXACTLY one marker is
+    found, done_spec overall looks like a genuine short checklist (not a
+    rambling wall of text), and the marker appears early (where a real
+    "- Output: [...]" line always does). A checklist naming two+ assets,
+    or mixing an asset with real code requirements, still needs
+    Architect's genuine decomposition -- this only short-circuits the
+    trivial, unambiguous case.
+
+    Regression this directly fixes: diagnosed live -- FRIDAY-Spec stalled
+    (see spec.define's own stall_reason handling) and, even after the
+    forced "stop reconsidering" nudge, produced a long, rambling response
+    that literally echoed fragments of ITS OWN system-prompt instructions
+    back as if they were its answer. Buried somewhere in that multi-
+    thousand-character noise was exactly one INCIDENTAL substring shaped
+    like an asset marker -- enough to pass the old "exactly one match"
+    check alone -- and the whole mess got treated as a deliberate, clean
+    single-asset declaration: Mark42-Artist was sent off to generate an
+    image from a "brief" that was really a chunk of internal prompt text,
+    not a real one, producing a nonsense image as the task's reported
+    "final result". A genuine checklist following FRIDAY-Spec's own
+    formatting instructions (3-6 short '- ' lines) is always short and
+    states its output near the top -- length and position catch this
+    failure mode without needing to parse the checklist's structure.
+    """
+    matches = list(architect._ASSET_MARKER_RE.finditer(done_spec))
+    if len(matches) != 1:
+        return None
+    if len(done_spec) > 700 or matches[0].start() > 300:
+        return None
+    return f"STEP 1: {matches[0].group(0)}"
 
 
 # Safety margin (tokens) subtracted from an external server's own ctx
@@ -401,7 +499,16 @@ def _coder_task_text(
         text += (
             f"\n\n[Confirmed issues from earlier review(s) -- {tester.CODENAME} found these "
             f"SPECIFIC, real problems before. The new implementation must actually fix them, "
-            f"not just restate the original request]\n{issues_block}"
+            f"not just restate the original request. If an issue above describes the wrong "
+            f"STRUCTURE or approach (e.g. the wrong kind of visual/behavior entirely, not a "
+            f"missing detail on an otherwise-right approach), REMOVE or REPLACE the prior "
+            f"code responsible for it -- do not leave it in place and just add more code "
+            f"alongside it. Diagnosed live: a black-hole visualization task's own plan called "
+            f"for a procedurally-rendered warped disk, but the coder's first attempt instead "
+            f"built an unrelated N-body orbiting-particle simulation; every later redesign and "
+            f"retry kept patching cosmetic details onto that same wrong particle code instead "
+            f"of tearing it out, so the required disk shape was never actually produced even "
+            f"after 16 cycles.]\n{issues_block}"
         )
     return text
 
@@ -427,6 +534,82 @@ def _feedback_task_text(source: str, detail: str) -> str:
         f"this one thing.]\n\n"
         f"{source}'s finding: {detail}\n\n"
         f"Fix ONLY this. Once it's addressed, stop -- do not attempt any other part of the step."
+    )
+
+
+def _delete_files_for_restart(root: Path, changed_files: list[str]) -> list[str]:
+    """
+    Actually remove, from disk, every file BleedingEdge-Coder has touched so
+    far this run -- used only when Hulkbuster-Tester/Rescue-User flags a
+    FOUNDATIONAL violation (tester.Verdict.foundational_violation/
+    user_gate.UserRuling.foundational_violation): the coder ignored a
+    structural instruction from the plan and built something fundamentally
+    different, not just something with a missing/wrong detail. Per the
+    user's explicit request: in this specific case, patch-style retries
+    never recover it -- the existing (wrong) code must be thrown away, not
+    built around. Diagnosed live on a black-hole visualization task: the
+    coder's very first attempt built an unrelated N-body orbiting-particle
+    simulation instead of the architect-specified procedurally-rendered
+    disk; every later redesign and retry just patched cosmetic details onto
+    that same wrong code for 16 cycles, so the required shape was never
+    actually produced.
+
+    Best-effort and silent on any individual file -- a path that's already
+    gone, or can't be removed, is simply skipped, not an error; returns
+    only the paths actually deleted, for the next task text to name.
+    """
+    deleted = []
+    for f in changed_files:
+        if f.endswith(" (deleted)"):  # tester.snapshot's own diff already marks these gone
+            continue
+        path = root / f
+        try:
+            if path.is_file():
+                path.unlink()
+                deleted.append(f)
+        except OSError:
+            pass
+    return deleted
+
+
+def _foundational_restart_task_text(
+    task: str, plan: str, step_desc: str, step_index: int, total_steps: int,
+    violation_detail: str, deleted_files: list[str],
+) -> str:
+    """
+    Companion to _delete_files_for_restart: the coder's next prompt for a
+    FOUNDATIONAL violation must be a fresh start, not an isolated patch
+    like _feedback_task_text -- and per the user's explicit request, it
+    must say explicitly what NOT to do, not just what's missing, since the
+    whole point is the wrong approach must not simply be rebuilt in a
+    slightly different shape.
+    """
+    deleted_note = (
+        f"The previous implementation ({', '.join(deleted_files)}) has just been DELETED -- it is "
+        f"gone, not merely wrong. There is nothing to patch; write this from nothing."
+        if deleted_files else
+        "The previous implementation's approach must not be reused, even though its files may still "
+        "be present -- treat this as starting from nothing."
+    )
+    task_for_step = (
+        task if total_steps <= 1 else
+        f"(part of a larger task, split into {total_steps} steps -- your job this turn is ONLY "
+        f"the step below; ignore anything else the larger task may have mentioned)\n"
+        f"{task[:300]}{'…' if len(task) > 300 else ''}"
+    )
+    # Mark2-Architect's plan is exactly what got ignored -- re-include it
+    # here (unlike the ordinary isolated-fix retry, which omits it) so the
+    # fresh attempt actually sees the structural instruction it must now
+    # follow, not just the one step in isolation.
+    plan_block = f"\n\n[Mark2-Architect's plan, for context]\n{plan}" if total_steps > 1 else ""
+    return (
+        f"[FRESH START -- this is NOT a patch, see below]\n{deleted_note}\n\n"
+        f"WHAT NOT TO DO (the exact mistake just confirmed -- do not reproduce this in any form, "
+        f"even restructured or renamed): {violation_detail}\n\n"
+        f"{task_for_step}{plan_block}\n\n"
+        f"[YOUR ONLY JOB RIGHT NOW -- step {step_index + 1} of {total_steps}]\n{step_desc}\n\n"
+        f"Build this step from scratch, following the plan above -- not the discarded approach "
+        f"described in WHAT NOT TO DO."
     )
 
 
@@ -513,8 +696,7 @@ async def run_task(
         )
 
     if not tester_enabled or coding_agent._looks_like_question(task):
-        await _ensure_role(config, "coder")
-        coder_model, _ = _role_model(config, "coder")
+        coder_model = await _ensure_role(config, "coder")
         return await coder.implement(
             task, codebase_ctx, root, language, conversation,
             model=coder_model, max_tokens=config["max_tokens"], max_rounds=config["max_rounds"],
@@ -542,9 +724,16 @@ async def run_task(
     answer = ""
     verdict: "tester.Verdict | None" = None
     coder_attempts_this_plan = 0  # attempts against the CURRENT STEP of the current plan
+    # Consecutive cycles tester.review()'s own interactive-play gate has hard-
+    # CHALLENGEd this step for lack of play evidence (see cli.tester.
+    # MAX_PLAY_VERIFICATION_RETRIES, which this is compared against) -- reset
+    # at the SAME two points as coder_attempts_this_plan, for the same reason:
+    # a play failure against a step that's since advanced or been redesigned
+    # proves nothing about the NEW context.
+    play_verification_failures = 0
     architect_redesigns_this_findings = 0
     known_issues: list[str] = []  # confirmed problems, accumulated across the whole run (see _coder_task_text)
-    # Mark42-Artist/EDITH-Animator's own retry feedback for the CURRENT asset-
+    # Mark42-Artist's own retry feedback for the CURRENT asset-
     # generation step -- unlike BleedingEdge-Coder, which gets Hulkbuster-
     # Tester's CHALLENGE detail folded into its next task_text via
     # _feedback_task_text, an asset step re-read the SAME original brief
@@ -576,10 +765,12 @@ async def run_task(
                 console.print(f"\n[bold yellow]🛡 {user_gate.CODENAME} — "
                               f"one last look before giving up…[/]")
                 final_ruling = await user_gate.review_interactive(
-                    task, answer, verdict, root, vlm_model=vlm_model, done_spec=done_spec)
+                    task, answer, verdict, root, vlm_model=vlm_model, done_spec=done_spec,
+                    play_report=verdict.play_report, play_required=verdict.play_required)
                 if final_ruling.approved:
                     console.print(f"[bold green]🛡 {user_gate.CODENAME} says it's actually fine "
                                   f"-- accepting it.[/]")
+                    user_gate._stop_launched_viewer()
                     return answer
                 if final_ruling.feedback:
                     # Regression this directly addresses: diagnosed live --
@@ -618,24 +809,37 @@ async def run_task(
             break
         if plan is None or architect_feedback is not None:
             is_redesign = architect_feedback is not None
-            console.print(f"\n[bold cyan]🛠 {architect.CODENAME} "
-                          f"{'revising' if architect_feedback else 'designing'}…[/]")
-            # Regression: diagnosed live -- without this reset, the status
-            # footer blended Mark2-Architect's redesign time INTO
-            # BleedingEdge-Coder's next attempt (the only reset was after a
-            # verdict failure, not before a redesign), making a slow
-            # redesign look like part of an even slower coder attempt --
-            # exactly the "one ever-growing figure" problem run_stats_reset
-            # exists to prevent, just at a coarser granularity than needed.
-            run_stats_reset()
-            await _ensure_role(config, "architect")
-            architect_model, _ = _role_model(config, "architect")
-            plan = await architect.design(
-                task, findings, done_spec, codebase_ctx, root, feedback=architect_feedback,
-                model=architect_model, max_tokens=config["max_tokens"], images=images,
-            )
+            # Only ever tried on the FIRST pass, never a redesign -- if the
+            # single-asset-step plan already failed once, Architect's real
+            # judgment (not a repeat of the identical step) is what's
+            # actually needed next, same as the normal escalation path.
+            bypass_plan = None if is_redesign else _pure_asset_plan(done_spec)
+            if bypass_plan is not None:
+                console.print(f"\n[dim]⚡ {spec.CODENAME}'s Definition of Done names a single "
+                               f"generated asset as the entire deliverable -- skipping "
+                               f"{architect.CODENAME}, routing straight to the asset-generation "
+                               f"step.[/]")
+                plan = bypass_plan
+            else:
+                console.print(f"\n[bold cyan]🛠 {architect.CODENAME} "
+                              f"{'revising' if architect_feedback else 'designing'}…[/]")
+                # Regression: diagnosed live -- without this reset, the status
+                # footer blended Mark2-Architect's redesign time INTO
+                # BleedingEdge-Coder's next attempt (the only reset was after a
+                # verdict failure, not before a redesign), making a slow
+                # redesign look like part of an even slower coder attempt --
+                # exactly the "one ever-growing figure" problem run_stats_reset
+                # exists to prevent, just at a coarser granularity than needed.
+                run_stats_reset()
+                await _ensure_role(config, "architect")
+                architect_model, _ = _role_model(config, "architect")
+                plan = await architect.design(
+                    task, findings, done_spec, codebase_ctx, root, feedback=architect_feedback,
+                    model=architect_model, max_tokens=config["max_tokens"], images=images,
+                )
             architect_feedback = None
             coder_attempts_this_plan = 0
+            play_verification_failures = 0
             asset_retry_feedback = None
             # A redesign is a new approach -- re-split it into fresh steps and
             # start BleedingEdge-Coder over from the first one (see
@@ -657,6 +861,23 @@ async def run_task(
             # re-derive steps from the task directly instead.
             if len(steps) <= 1 and len(list(architect._STEP_RE.finditer(task))) >= 2:
                 steps = architect.parse_steps(task, max_steps=_steps_cap(config))
+            # Ensure the REMAINING global cycle budget can actually cover this
+            # plan: a plan with N steps needs at least N cycles just to attempt
+            # each step once, plus a little room for the (routine, often
+            # legitimate) single retry Hulkbuster-Tester triggers on some
+            # steps. Diagnosed live -- a 9-step plan against a flat
+            # DEFAULT_MAX_CYCLES=10 ran out of budget after only 7 steps
+            # because 3 of them needed one retry each; steps 8/9 were never
+            # even attempted, through no fault of their own. Only ever grows
+            # max_cycles, never shrinks it, and only kicks in for genuinely
+            # multi-step plans -- a single-step plan (the common fallback
+            # when Mark2-Architect's own plan has no "STEP n:" structure)
+            # keeps today's behavior, and an explicitly configured max_cycles
+            # is still honored exactly as before for it.
+            if len(steps) > 1:
+                min_cycles_needed = (cycle - 1) + len(steps) + max(1, len(steps) // 3)
+                if min_cycles_needed > max_cycles:
+                    max_cycles = min_cycles_needed
             step_index = 0
             task_text = _coder_task_text(task, plan, steps[step_index], step_index, len(steps), known_issues,
                                           focused=_coder_overridden(config))
@@ -684,48 +905,57 @@ async def run_task(
         # instead (see architect.parse_asset_marker/its own _SYSTEM
         # section). Checked fresh every cycle (not cached), so a step
         # that gets re-attempted after a CHALLENGE is re-routed exactly
-        # the same way each time -- these two roles are never part of the
-        # fixed pipeline, only invoked when a step actually calls for them.
-        asset_marker = architect.parse_asset_marker(steps[step_index])
+        # the same way each time -- this role is never part of the fixed
+        # pipeline, only invoked when a step actually calls for it.
+        brief = architect.parse_asset_marker(steps[step_index])
         generated_asset_path: Path | None = None
-        if asset_marker:
-            kind, brief, source_image = asset_marker
-            if asset_retry_feedback:
+        if brief is not None:
+            # A TIMEOUT is not a content problem -- there's nothing in the
+            # BRIEF to "fix", the job was just too slow for the budget, so
+            # appending a "fix this specific problem" instruction below
+            # would be actively misleading prompt text for this case.
+            previous_timed_out = bool(asset_retry_feedback and "timed out after" in asset_retry_feedback)
+            if asset_retry_feedback and not previous_timed_out:
                 # Steer the RETRY -- see asset_retry_feedback's own
                 # declaration for why a plain re-roll of the identical
                 # brief isn't good enough (diffusion generation has no
                 # memory of what Hulkbuster-Tester just rejected and why).
                 brief = (f"{brief}. IMPORTANT: a previous attempt at this exact brief was rejected "
                          f"-- fix this specific problem this time: {asset_retry_feedback}")
-            role = "artist" if kind == "image" else "animator"
-            asset_base_url = _role_base_url(config, role)
+            asset_base_url = _role_base_url(config, "artist")
             if not asset_base_url:
                 # Degrade honestly -- same posture as every other sub-
                 # agent's own-failure handling -- rather than crashing on
-                # a None base_url, or silently skipping the step.
-                answer = (f"(no \"{role}\" entry configured in --model-config -- "
-                           f"cannot generate this {kind} asset: {brief!r})")
+                # a None base_url, or silently skipping the step. Spelled
+                # out as an actual next step (not just "not configured"),
+                # since this is the single most common first-run gap: a
+                # fresh jarvis-code checkout has no reason to already have
+                # sd-server built/configured -- see cli.agent._missing_
+                # binary_hint for the matching message when it IS
+                # configured but the binary itself can't be found.
+                answer = (f"(no \"artist\" entry configured in --model-config -- cannot generate "
+                           f"this image asset: {brief!r}. Please install sd-server "
+                           f"(https://github.com/leejet/stable-diffusion.cpp) and add an \"artist\" "
+                           f"entry pointing at it -- see the README's 'Generated game art' section "
+                           f"for a worked example.)")
                 console.print(f"  [bold red]{answer}[/]")
             else:
-                await _ensure_role(config, role)
-                if kind == "image":
-                    console.print(f"\n[bold cyan]🎨 {artist.CODENAME} generating step "
-                                  f"{step_index + 1}/{len(steps)}… (cycle {cycle}/{max_cycles})[/]")
-                    answer = await artist.generate(brief, root, base_url=asset_base_url)
-                else:
-                    console.print(f"\n[bold cyan]🎬 {animator.CODENAME} animating step "
-                                  f"{step_index + 1}/{len(steps)}… (cycle {cycle}/{max_cycles})[/]")
-                    answer = await animator.animate(brief, root, base_url=asset_base_url,
-                                                      source_image=source_image)
+                await _ensure_role(config, "artist")
+                console.print(f"\n[bold cyan]🎨 {artist.CODENAME} generating step "
+                              f"{step_index + 1}/{len(steps)}… (cycle {cycle}/{max_cycles})[/]")
+                answer = await artist.generate(
+                    brief, root, base_url=asset_base_url,
+                    generation_params=_role_generation_params(config, "artist"),
+                    native_alpha=_role_native_alpha(config, "artist"),
+                )
                 if not answer.startswith("("):
                     # Fold the produced path into known_issues (reused as a
                     # general "things the next step needs to know" channel,
                     # not just confirmed problems) so a LATER code step --
                     # e.g. "load assets/knight.png and blit it" -- knows the
-                    # real filename Mark42-Artist/EDITH-Animator actually
-                    # chose (see cli.artist._slugify).
-                    codename = artist.CODENAME if kind == "image" else animator.CODENAME
-                    note = f"{codename} produced: {answer}"
+                    # real filename Mark42-Artist actually chose (see
+                    # cli.artist._slugify).
+                    note = f"{artist.CODENAME} produced: {answer}"
                     if note not in known_issues:
                         known_issues.append(note)
                         known_issues = known_issues[-MAX_KNOWN_ISSUES:]
@@ -734,14 +964,13 @@ async def run_task(
                     # live-diagnosed gap this closes (a blurry/incoherent
                     # generated image otherwise passed on file-existence
                     # alone, since _capture_pygame_screenshot never fires
-                    # for a changed .png/.mp4, only a changed .py script).
+                    # for a changed .png, only a changed .py script).
                     generated_asset_path = root / answer
             conversation.append({"role": "assistant", "content": f"[asset generation step] {answer}"})
         else:
-            await _ensure_role(config, "coder")
+            coder_model = await _ensure_role(config, "coder")
             console.print(f"\n[bold cyan]⚔ {coder.CODENAME} implementing step {step_index + 1}/{len(steps)}… "
                           f"(cycle {cycle}/{max_cycles})[/]")
-            coder_model, _ = _role_model(config, "coder")
             answer = await coder.implement(
                 task_text, codebase_ctx, root, language, conversation,
                 model=coder_model, max_tokens=config["max_tokens"], max_rounds=config["max_rounds"],
@@ -753,13 +982,55 @@ async def run_task(
 
         await _ensure_role(config, "tester")
         tester_model, _ = _role_model(config, "tester")
+        # Ensured here (not just later at the normal User turn) because
+        # tester.review() itself may need the "user" model/server resident
+        # RIGHT NOW to actually play the final-step program (see
+        # _role_interactive_play/cli.user_gate.play_and_report) -- a no-op
+        # unless a project has opted in.
+        #
+        # Guarded to real, final CODE steps only -- diagnosed live: this
+        # used to run unconditionally, so an ASSET-generation step (no
+        # program to play at all -- it produces an image/video file, not
+        # something with keys/mouse input) still paid the full cost of
+        # unloading the coder's context and spawning the "user" role's own
+        # external server (e.g. UI-TARS), every single cycle, even when
+        # that step's answer already made play-verification moot (a zero-
+        # file-changed timeout, say) -- pure waste, tester.review()'s own
+        # play_required computation already ANDs interactive_play with
+        # user_play_model/base_url, so passing None here for a step that
+        # was never going to use it is a no-op for correctness, not a
+        # behavior change for any step that DOES qualify.
+        user_model: str | None = None
+        user_base_url: str | None = None
+        if is_final_step and brief is None and _role_interactive_play(config, "user"):
+            await _ensure_role(config, "user")
+            user_model, _ = _role_model(config, "user")
+            # Falls back to LM Studio's own fixed local endpoint when "user"
+            # has no dedicated "base_url" of its own -- i.e. it's a normal
+            # LM-Studio-managed model (swapped in via _ensure_role just
+            # above, same as every other role), not a separate externally-
+            # managed server like UI-TARS was. play_and_report's own
+            # generated harness is a STANDALONE subprocess with no access
+            # to this process's agent.LMSTUDIO_URL global, so it needs this
+            # URL spelled out explicitly regardless of which case applies.
+            user_base_url = _role_base_url(config, "user") or coding_agent._DEFAULT_LMSTUDIO_URL
         # tester.review() prints its own "reviewing…" announcement.
         verdict = await tester.review(
             task, answer, root, before_snapshot, conversation,
             model=tester_model, max_tokens=config["max_tokens"], done_spec=done_spec,
             step_desc=steps[step_index], is_final_step=is_final_step, images=images,
             generated_asset_path=generated_asset_path,
+            interactive_play=_role_interactive_play(config, "user"),
+            user_play_model=user_model, user_play_base_url=user_base_url,
+            play_verification_failures=play_verification_failures,
         )
+        # Track regardless of PASS/CHALLENGE -- review()'s own post-cap
+        # fallthrough (see MAX_PLAY_VERIFICATION_RETRIES) can still PASS
+        # while play_verification_failed is True, and that still needs to
+        # count toward the streak for consistency with coder_attempts_
+        # this_plan's own always-incremented style.
+        if verdict.play_verification_failed:
+            play_verification_failures += 1
 
         if verdict.verdict == "PASS" and not is_final_step:
             # This step is done but the plan has more -- advance to the
@@ -769,6 +1040,7 @@ async def run_task(
                            f"{verdict.detail}")
             step_index += 1
             coder_attempts_this_plan = 0
+            play_verification_failures = 0
             asset_retry_feedback = None
             task_text = _coder_task_text(task, plan, steps[step_index], step_index, len(steps), known_issues,
                                           focused=_coder_overridden(config))
@@ -794,7 +1066,7 @@ async def run_task(
         if verdict.verdict != "PASS":
             known_issues.append(verdict.detail)
             known_issues = known_issues[-MAX_KNOWN_ISSUES:]
-            if asset_marker:
+            if brief is not None:
                 # Give the RETRY of THIS SAME asset step something concrete
                 # to act on -- see asset_retry_feedback's own declaration
                 # above for the regression this fixes. Read in the asset-
@@ -828,6 +1100,14 @@ async def run_task(
                     f"{tester.CODENAME} still challenges the implementation after "
                     f"{coder_attempts_this_plan} attempt(s): {verdict.detail}"
                 )
+            elif verdict.foundational_violation:
+                deleted = _delete_files_for_restart(root, verdict.changed_files)
+                if deleted:
+                    console.print(f"  [dim]🗑 deleted {', '.join(deleted)} -- foundational "
+                                   f"violation, restarting this step from scratch[/]")
+                task_text = _foundational_restart_task_text(
+                    task, plan, steps[step_index], step_index, len(steps), verdict.detail, deleted)
+                conversation.clear()  # same reasoning as the redesign path's own conversation.clear()
             elif verdict.is_runtime_error and verdict.test_output:
                 task_text = _runtime_error_task_text(task, verdict.test_output)
             else:
@@ -838,21 +1118,42 @@ async def run_task(
         print_labeled_markdown(f"\n[green]🧪 {tester.CODENAME}:[/]", verdict.detail)
         await _ensure_role(config, "user")
         user_model, _ = _role_model(config, "user")
+        if generated_asset_path is not None:
+            # Surfaced again HERE, not just once in Mark42-Artist's own
+            # earlier "saved ..." line (easy to miss, scrolled past by
+            # Hulkbuster-Tester's own review in between)
+            # -- per the user's explicit request, right where they're
+            # about to be asked to look at and sign off on it, so the
+            # path to actually open (e.g. via @mention + "open it") is
+            # immediately at hand rather than requiring a scroll back.
+            console.print(f"  [dim]📄 generated asset: {answer}[/]")
         console.print(f"\n[bold green]🛡 {user_gate.CODENAME} reviewing…[/]")
         ruling = await (
-            user_gate.review_interactive(task, answer, verdict, root, vlm_model=vlm_model, done_spec=done_spec)
+            user_gate.review_interactive(task, answer, verdict, root, vlm_model=vlm_model, done_spec=done_spec,
+                                          play_report=verdict.play_report, play_required=verdict.play_required)
             if interactive else
             user_gate.review_headless(task, answer, verdict, model=user_model,
                                        max_tokens=config["max_tokens"], done_spec=done_spec,
-                                       root=root, images=images)
+                                       root=root, images=images, play_report=verdict.play_report,
+                                       play_required=verdict.play_required)
         )
         if ruling.approved:
+            user_gate._stop_launched_viewer()
             return answer
 
         print_labeled_markdown(f"[bold yellow]🛡 {user_gate.CODENAME} requests changes:[/]", ruling.feedback)
         known_issues.append(ruling.feedback)
         known_issues = known_issues[-MAX_KNOWN_ISSUES:]
-        task_text = _feedback_task_text("the user", ruling.feedback)
+        if ruling.foundational_violation:
+            deleted = _delete_files_for_restart(root, verdict.changed_files)
+            if deleted:
+                console.print(f"  [dim]🗑 deleted {', '.join(deleted)} -- foundational "
+                               f"violation, restarting this step from scratch[/]")
+            task_text = _foundational_restart_task_text(
+                task, plan, steps[step_index], step_index, len(steps), ruling.feedback, deleted)
+            conversation.clear()
+        else:
+            task_text = _feedback_task_text("the user", ruling.feedback)
         run_stats_reset()
         # A user rejection feeds back as the next cycle's coder attempt,
         # same as a tester challenge would -- it counts toward the same
@@ -864,6 +1165,7 @@ async def run_task(
         f"\n[bold red]⚠ the squad could not converge[/] on a solution "
         f"{tester.CODENAME} and {user_gate.CODENAME} both accept, after {max_cycles} cycle(s)."
     )
+    user_gate._stop_launched_viewer()
     return (
         f"⚠️ **Not actually completed -- {tester.CODENAME} and/or the user never fully signed off, "
         f"after {max_cycles} cycle(s).**\n\nLast attempt's answer:\n{answer}{extra}"

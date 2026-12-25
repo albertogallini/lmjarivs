@@ -126,6 +126,52 @@ class TestGather:
         assert ctx_calls and ctx_calls[0] > 0
 
 
+class TestSkillsWiring:
+    def test_read_skill_tool_is_available(self):
+        names = {t["function"]["name"] for t in scout._GATHERER_TOOLS}
+        assert "read_skill" in names
+
+    def test_discovery_block_for_squad_scout_is_injected_into_system_message(
+        self, monkeypatch, tmp_path
+    ):
+        from cli import skills
+
+        skills_dir = tmp_path / "skills"
+        skills_dir.mkdir()
+        (skills_dir / "a.md").write_text(
+            "---\nname: a-skill\ndescription: Does A\ntriggers: alpha\n"
+            "applies_to: squad:scout\n---\n\nBody.\n"
+        )
+        monkeypatch.setattr(skills, "SKILLS_ROOT", skills_dir)
+
+        captured = {}
+
+        async def fake_stream_llm(payload, printer=None):
+            captured["system"] = payload["messages"][0]["content"]
+            return "No external research needed -- this is self-contained.", None, None
+
+        monkeypatch.setattr(scout.coding_agent, "_stream_llm", fake_stream_llm)
+
+        asyncio.run(scout.gather("task", None, model="m", root=tmp_path))
+        assert "a-skill" in captured["system"]
+
+    def test_no_skills_present_still_produces_the_plain_system_prompt(self, monkeypatch, tmp_path):
+        from cli import skills
+
+        monkeypatch.setattr(skills, "SKILLS_ROOT", tmp_path / "empty-skills")
+
+        captured = {}
+
+        async def fake_stream_llm(payload, printer=None):
+            captured["system"] = payload["messages"][0]["content"]
+            return "No external research needed -- this is self-contained.", None, None
+
+        monkeypatch.setattr(scout.coding_agent, "_stream_llm", fake_stream_llm)
+
+        asyncio.run(scout.gather("task", None, model="m", root=tmp_path))
+        assert captured["system"] == scout._SYSTEM
+
+
 class TestSystemPromptClarifiesNoLocalFileAccess:
     """
     Regression: diagnosed live, two iterations deep.

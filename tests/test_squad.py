@@ -23,9 +23,11 @@ from cli import tester as tester_mod
 from cli import user_gate as user_gate_mod
 
 
-def _verdict(verdict="PASS", detail="ok", *, is_runtime_error=False, test_output=None):
-    return tester_mod.Verdict(verdict=verdict, detail=detail, changed_files=["a.py"],
-                               test_output=test_output, is_runtime_error=is_runtime_error)
+def _verdict(verdict="PASS", detail="ok", *, is_runtime_error=False, test_output=None,
+              foundational_violation=False, changed_files=None):
+    return tester_mod.Verdict(verdict=verdict, detail=detail, changed_files=changed_files or ["a.py"],
+                               test_output=test_output, is_runtime_error=is_runtime_error,
+                               foundational_violation=foundational_violation)
 
 
 def _config(**overrides):
@@ -44,7 +46,7 @@ def _config(**overrides):
 
 def _run(monkeypatch, *, scout_results=None, spec_results=None, architect_results=None,
           coder_results=None, tester_results=None, user_results=None, cycles_results=None,
-          interactive=True, task="fix a.py", config=None, conversation=None):
+          interactive=True, task="fix a.py", config=None, conversation=None, root=None):
     scout_calls, spec_calls, architect_calls, coder_calls, tester_calls, user_calls, cycles_calls = (
         [], [], [], [], [], [], [])
     conversation = [] if conversation is None else conversation
@@ -73,15 +75,15 @@ def _run(monkeypatch, *, scout_results=None, spec_results=None, architect_result
 
     async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
                            done_spec=None, step_desc=None, is_final_step=True, images=None,
-                               generated_asset_path=None):
+                               generated_asset_path=None, **kw):
         tester_calls.append((answer, step_desc, is_final_step))
         return (tester_results or [_verdict()] * 10).pop(0)
 
-    async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None):
+    async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None, **kw):
         user_calls.append(answer)
         return (user_results or [user_gate_mod.UserRuling(approved=True)] * 10).pop(0)
 
-    async def fake_review_headless(task, answer, verdict, *, model, max_tokens, done_spec=None, root=None, images=None):
+    async def fake_review_headless(task, answer, verdict, *, model, max_tokens, done_spec=None, root=None, images=None, **kw):
         user_calls.append(answer)
         return (user_results or [user_gate_mod.UserRuling(approved=True)] * 10).pop(0)
 
@@ -104,7 +106,7 @@ def _run(monkeypatch, *, scout_results=None, spec_results=None, architect_result
     monkeypatch.setattr(squad.user_gate, "ask_for_more_cycles", fake_ask_for_more_cycles)
 
     answer = asyncio.run(squad.run_task(
-        task, "codebase ctx", Path("/tmp"), "Python", conversation, None, config or _config(),
+        task, "codebase ctx", root or Path("/tmp"), "Python", conversation, None, config or _config(),
         interactive=interactive,
     ))
     return answer, dict(scout=scout_calls, spec=spec_calls, architect=architect_calls,
@@ -356,6 +358,39 @@ class TestStepByStepPlan:
         assert len(calls["architect"]) == 1  # never had to redesign the whole plan
         assert len(calls["coder"]) == 3
 
+    def test_long_plan_auto_extends_a_too_small_max_cycles(self, monkeypatch):
+        # Regression this directly fixes: diagnosed live -- a 9-step plan
+        # against the flat DEFAULT_MAX_CYCLES ran out of budget partway
+        # through, through no fault of the later steps, which never even
+        # got attempted. A genuinely multi-step plan must not be starved
+        # by an explicitly-small max_cycles either -- the budget should
+        # grow to cover at least one attempt per step.
+        plan = "\n".join(f"STEP {i}: do part {i}." for i in range(1, 7))  # 6 steps
+        answer, calls = _run(
+            monkeypatch,
+            architect_results=[plan],
+            coder_results=[f"step{i} done" for i in range(1, 7)],
+            tester_results=[_verdict("PASS", f"step {i} ok") for i in range(1, 7)],
+            config=_config(max_cycles=3),  # too small for 6 steps on its own
+        )
+        assert answer == "step6 done"
+        assert len(calls["coder"]) == 6
+
+    def test_short_plan_does_not_extend_an_explicit_max_cycles(self, monkeypatch):
+        # The flip side of the above: a single-step (fallback) plan must
+        # keep honoring an explicitly small max_cycles exactly as before --
+        # the auto-extension is scoped to genuinely multi-step plans only.
+        tester_sequence = [_verdict("CHALLENGE", "nope")] * 2
+        answer, calls = _run(
+            monkeypatch,
+            coder_results=["attempt"] * 2,
+            tester_results=tester_sequence,
+            user_results=[user_gate_mod.UserRuling(approved=False, feedback="")],
+            config=_config(max_cycles=2),
+        )
+        assert "Not actually completed" in answer
+        assert len(calls["coder"]) == 2
+
     def test_redesign_restarts_from_the_first_step_of_the_new_plan(self, monkeypatch):
         old_plan = "STEP 1: wrong approach."
         new_plan = "STEP 1: right approach part A.\nSTEP 2: right approach part B."
@@ -425,6 +460,28 @@ class TestScoutEscalation:
         )
         assert "Not actually completed" in answer
         assert len(calls["coder"]) == 2
+
+    def test_give_up_path_stops_any_window_rescue_user_had_launched(self, monkeypatch):
+        """Regression this directly fixes: diagnosed live -- a task stuck
+        failing review for the full cycle budget calls review_interactive
+        (and therefore cli.user_gate._launch_for_viewing, opening a real
+        game window) once per cycle with no cleanup, leaving every earlier
+        cycle's window running as an orphan that eventually gets swept up
+        by an abrupt session-ending signal (see cli.user_gate._stop_
+        launched_viewer's own docstring for the macOS "MallocStackLogging"
+        notice this was observed to produce). The give-up path must stop
+        the final one before returning."""
+        stop_calls = []
+        monkeypatch.setattr(squad.user_gate, "_stop_launched_viewer", lambda: stop_calls.append(True))
+
+        _run(
+            monkeypatch,
+            coder_results=["attempt"] * 2,
+            tester_results=[_verdict("CHALLENGE", "nope")] * 2,
+            user_results=[user_gate_mod.UserRuling(approved=False, feedback="")],
+            config=_config(max_cycles=2),
+        )
+        assert stop_calls == [True]
 
 
 class TestFinalUserLook:
@@ -529,7 +586,7 @@ class TestFinalUserLook:
         tester_sequence = [_verdict("CHALLENGE", "nope")] * squad.DEFAULT_MAX_CYCLES
         headless_calls = []
 
-        async def fake_headless(task, answer, verdict, *, model, max_tokens, done_spec=None, root=None, images=None):
+        async def fake_headless(task, answer, verdict, *, model, max_tokens, done_spec=None, root=None, images=None, **kw):
             headless_calls.append(1)
             return user_gate_mod.UserRuling(approved=False, feedback="still broken")
 
@@ -546,6 +603,160 @@ class TestFinalUserLook:
         # (only invoked on a PASS) never fires either -- and headless mode
         # gets no bonus "final look" call, by design.
         assert headless_calls == []
+
+
+class TestInteractivePlayWiring:
+    """
+    cli.squad._role_interactive_play and the resulting play_report --
+    confirms the WHOLE round trip: the "user" role's interactive_play/
+    model/base_url config actually reaches tester.review()'s new kwargs,
+    and the play_report that comes back on the Verdict actually reaches
+    Rescue-User's own review afterward (reusing the SAME cycle's
+    evidence, not re-playing a second time).
+    """
+
+    def _config_with_interactive_play(self, **overrides):
+        cfg = _config(**overrides)
+        cfg.setdefault("role_models", {})
+        cfg["role_models"]["user"] = {
+            "model": "ui-tars", "base_url": "http://127.0.0.1:8092", "interactive_play": True,
+        }
+        return cfg
+
+    async def _fake_ensure_role(self, cfg, role):
+        pass  # "user" is configured with base_url/start_command here -- never actually spawn anything in a test
+
+    def test_tester_review_receives_the_interactive_play_config(self, monkeypatch):
+        config = self._config_with_interactive_play()
+        seen = {}
+
+        async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
+                               done_spec=None, step_desc=None, is_final_step=True, images=None,
+                               generated_asset_path=None, **kw):
+            seen.update(kw)
+            return _verdict("PASS", "ok")
+
+        async def fake_review_headless(task, answer, verdict, *, model, max_tokens, done_spec=None,
+                                        root=None, images=None, **kw):
+            return user_gate_mod.UserRuling(approved=True)
+
+        monkeypatch.setattr(squad.scout, "gather", lambda *a, **k: _async_str("findings"))
+        monkeypatch.setattr(squad.spec, "define", lambda *a, **k: _async_str("Definition of Done"))
+        monkeypatch.setattr(squad.architect, "design", lambda *a, **k: _async_str("Apply the fix."))
+        monkeypatch.setattr(squad.coder, "implement", lambda *a, **k: _async_str("done"))
+        monkeypatch.setattr(squad.tester, "review", fake_review)
+        monkeypatch.setattr(squad.tester, "snapshot", lambda root: {})
+        monkeypatch.setattr(squad.user_gate, "review_headless", fake_review_headless)
+        monkeypatch.setattr(squad, "_ensure_role", self._fake_ensure_role)
+
+        asyncio.run(squad.run_task(
+            "fix a.py", "ctx", Path("/tmp"), "Python", [], None, config, interactive=False,
+        ))
+
+        assert seen["interactive_play"] is True
+        assert seen["user_play_model"] == "ui-tars"
+        assert seen["user_play_base_url"] == "http://127.0.0.1:8092"
+
+    def test_play_report_from_tester_reaches_the_users_own_review(self, monkeypatch):
+        """The round trip's other half: a play_report set on the Verdict
+        tester.review() returns must reach review_headless/
+        review_interactive afterward -- the SAME cycle's already-gathered
+        evidence, not a fresh replay."""
+        config = self._config_with_interactive_play()
+        seen = {}
+
+        async def fake_review_headless(task, answer, verdict, *, model, max_tokens, done_spec=None,
+                                        root=None, images=None, play_report=None, **kw):
+            seen["play_report"] = play_report
+            return user_gate_mod.UserRuling(approved=True)
+
+        monkeypatch.setattr(squad.scout, "gather", lambda *a, **k: _async_str("findings"))
+        monkeypatch.setattr(squad.spec, "define", lambda *a, **k: _async_str("Definition of Done"))
+        monkeypatch.setattr(squad.architect, "design", lambda *a, **k: _async_str("Apply the fix."))
+        monkeypatch.setattr(squad.coder, "implement", lambda *a, **k: _async_str("done"))
+        monkeypatch.setattr(squad.tester, "review",
+                             lambda *a, **k: _async(tester_mod.Verdict(
+                                 verdict="PASS", detail="ok", changed_files=["a.py"], test_output=None,
+                                 play_report="Step 1: pressed up arrow -- paddle moved up.")))
+        monkeypatch.setattr(squad.tester, "snapshot", lambda root: {})
+        monkeypatch.setattr(squad.user_gate, "review_headless", fake_review_headless)
+        monkeypatch.setattr(squad, "_ensure_role", self._fake_ensure_role)
+
+        asyncio.run(squad.run_task(
+            "fix a.py", "ctx", Path("/tmp"), "Python", [], None, config, interactive=False,
+        ))
+
+        assert seen["play_report"] == "Step 1: pressed up arrow -- paddle moved up."
+
+    def test_interactive_play_off_by_default_reaches_tester_as_false(self, monkeypatch):
+        """Every existing project (no "interactive_play" in its config at
+        all) must keep getting False -- no behavior change."""
+        config = _config()  # no role_models["user"] override at all
+        seen = {}
+
+        async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
+                               done_spec=None, step_desc=None, is_final_step=True, images=None,
+                               generated_asset_path=None, **kw):
+            seen.update(kw)
+            return _verdict("PASS", "ok")
+
+        async def fake_review_headless(task, answer, verdict, *, model, max_tokens, done_spec=None,
+                                        root=None, images=None, **kw):
+            return user_gate_mod.UserRuling(approved=True)
+
+        monkeypatch.setattr(squad.scout, "gather", lambda *a, **k: _async_str("findings"))
+        monkeypatch.setattr(squad.spec, "define", lambda *a, **k: _async_str("Definition of Done"))
+        monkeypatch.setattr(squad.architect, "design", lambda *a, **k: _async_str("Apply the fix."))
+        monkeypatch.setattr(squad.coder, "implement", lambda *a, **k: _async_str("done"))
+        monkeypatch.setattr(squad.tester, "review", fake_review)
+        monkeypatch.setattr(squad.tester, "snapshot", lambda root: {})
+        monkeypatch.setattr(squad.user_gate, "review_headless", fake_review_headless)
+        monkeypatch.setattr(squad, "_ensure_role", self._fake_ensure_role)
+
+        asyncio.run(squad.run_task(
+            "fix a.py", "ctx", Path("/tmp"), "Python", [], None, config, interactive=False,
+        ))
+
+        assert seen["interactive_play"] is False
+
+    def test_play_verification_failures_streak_increments_across_cycles_and_resets_on_pass(self, monkeypatch):
+        """cli.squad owns the streak counter tester.review() compares
+        against MAX_PLAY_VERIFICATION_RETRIES -- confirms it actually
+        increments cycle-over-cycle (so review() eventually stands down
+        its hard gate rather than looping forever on a broken play
+        server) and is reset back to 0 once a step genuinely advances."""
+        config = self._config_with_interactive_play()
+        seen_streaks = []
+
+        async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
+                               done_spec=None, step_desc=None, is_final_step=True, images=None,
+                               generated_asset_path=None, **kw):
+            seen_streaks.append(kw["play_verification_failures"])
+            if len(seen_streaks) <= 2:
+                return tester_mod.Verdict(verdict="CHALLENGE", detail="play failed", changed_files=["a.py"],
+                                           test_output=None, play_required=True, play_verification_failed=True)
+            return tester_mod.Verdict(verdict="PASS", detail="ok", changed_files=["a.py"], test_output=None)
+
+        async def fake_review_headless(task, answer, verdict, *, model, max_tokens, done_spec=None,
+                                        root=None, images=None, **kw):
+            return user_gate_mod.UserRuling(approved=True)
+
+        monkeypatch.setattr(squad.scout, "gather", lambda *a, **k: _async_str("findings"))
+        monkeypatch.setattr(squad.spec, "define", lambda *a, **k: _async_str("Definition of Done"))
+        monkeypatch.setattr(squad.architect, "design", lambda *a, **k: _async_str("Apply the fix."))
+        monkeypatch.setattr(squad.coder, "implement", lambda *a, **k: _async_str("attempt"))
+        monkeypatch.setattr(squad.tester, "review", fake_review)
+        monkeypatch.setattr(squad.tester, "snapshot", lambda root: {})
+        monkeypatch.setattr(squad.user_gate, "review_headless", fake_review_headless)
+        monkeypatch.setattr(squad, "_ensure_role", self._fake_ensure_role)
+
+        asyncio.run(squad.run_task(
+            "fix a.py", "ctx", Path("/tmp"), "Python", [], None, config, interactive=False,
+        ))
+
+        # Cycle 1 sees the streak at 0 (nothing failed yet), cycle 2 sees it
+        # at 1 (one prior failure), cycle 3 sees it at 2 (two prior failures).
+        assert seen_streaks == [0, 1, 2]
 
 
 class TestMoreCyclesSuggestion:
@@ -592,11 +803,11 @@ class TestUserGate:
         interactive_called = []
         headless_called = []
 
-        async def fake_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None):
+        async def fake_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None, **kw):
             interactive_called.append(1)
             return user_gate_mod.UserRuling(approved=True)
 
-        async def fake_headless(task, answer, verdict, *, model, max_tokens, done_spec=None, root=None, images=None):
+        async def fake_headless(task, answer, verdict, *, model, max_tokens, done_spec=None, root=None, images=None, **kw):
             headless_called.append(1)
             return user_gate_mod.UserRuling(approved=True)
 
@@ -769,7 +980,7 @@ class TestRoleModelResolution:
 
         async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model,
                                max_tokens, done_spec=None, step_desc=None, is_final_step=True,
-                               images=None, generated_asset_path=None):
+                               images=None, generated_asset_path=None, **kw):
             calls.append(("tester.review", model))
             return _verdict()
 
@@ -1115,7 +1326,7 @@ class TestMixedModelSwap:
 
         async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model,
                                max_tokens, done_spec=None, step_desc=None, is_final_step=True,
-                               images=None, generated_asset_path=None):
+                               images=None, generated_asset_path=None, **kw):
             seen["tester"] = images
             return _verdict()
 
@@ -1170,6 +1381,118 @@ class TestCoderTaskTextBounded:
         assert "plan" not in text  # focused mode still drops the plan itself
 
 
+class TestCoderTaskTextKnownIssuesAllowsRewrite:
+    """
+    Diagnosed live on a black-hole gravitational-lensing task: the coder's
+    first attempt built an unrelated N-body orbiting-particle simulation
+    instead of the architect-specified procedurally-rendered disk. Every
+    later redesign/retry's known_issues block told it to "fix" the
+    confirmed problem but never said the prior code could be removed, so
+    it just patched cosmetic details onto the same wrong particle code for
+    16 cycles without ever tearing it out. Confirms the explicit
+    permission to remove/replace, not just add to, prior code when a
+    known issue describes the wrong structure/approach.
+    """
+
+    def test_known_issues_block_permits_removing_prior_code(self):
+        text = squad._coder_task_text(
+            "task", "plan", "do the one thing", 0, 1,
+            ["renders particle trails instead of the required disk shape"],
+        )
+        assert "REMOVE or REPLACE the prior" in text
+        assert "renders particle trails instead of the required disk shape" in text
+
+    def test_no_known_issues_omits_the_rewrite_permission(self):
+        text = squad._coder_task_text("task", "plan", "do the one thing", 0, 1, [])
+        assert "REMOVE or REPLACE" not in text
+
+
+class TestFoundationalViolationRestart:
+    """
+    Per the user's explicit request: a soft "you may remove code" permission
+    (see TestCoderTaskTextKnownIssuesAllowsRewrite above) wasn't enough --
+    when Hulkbuster-Tester/Rescue-User explicitly determines the coder
+    ignored a FOUNDATIONAL instruction from the plan (a different approach/
+    structure entirely, not a missing/wrong detail -- tester.Verdict.
+    foundational_violation / user_gate.UserRuling.foundational_violation),
+    the files it touched must be ACTUALLY DELETED from disk, and the next
+    coder prompt must be a fresh start that explicitly names what NOT to
+    do, not the normal single-issue isolated-fix retry.
+    """
+
+    def test_delete_files_for_restart_removes_real_files(self, tmp_path):
+        (tmp_path / "a.py").write_text("wrong approach")
+        (tmp_path / "b.py").write_text("also wrong")
+        deleted = squad._delete_files_for_restart(tmp_path, ["a.py", "b.py", "missing.py", "c.py (deleted)"])
+        assert sorted(deleted) == ["a.py", "b.py"]
+        assert not (tmp_path / "a.py").exists()
+        assert not (tmp_path / "b.py").exists()
+
+    def test_restart_task_text_names_what_not_to_do_and_the_deletion(self):
+        text = squad._foundational_restart_task_text(
+            "build a black hole sim", "plan text", "render the disk", 0, 1,
+            "built an unrelated particle simulation instead of a disk", ["blackhole.py"],
+        )
+        assert "FRESH START" in text
+        assert "WHAT NOT TO DO" in text
+        assert "built an unrelated particle simulation instead of a disk" in text
+        assert "blackhole.py" in text
+        assert "DELETED" in text
+        assert "ISOLATED FIX" not in text
+
+    def test_tester_foundational_violation_deletes_files_and_forces_fresh_start(self, monkeypatch, tmp_path):
+        (tmp_path / "a.py").write_text("wrong approach")
+        violation = _verdict(
+            "CHALLENGE", "FOUNDATIONAL VIOLATION: built the wrong thing entirely",
+            foundational_violation=True,
+        )
+        answer, calls = _run(
+            monkeypatch, root=tmp_path,
+            coder_results=["wrong attempt", "fixed attempt"],
+            tester_results=[violation, _verdict("PASS", "now correct")],
+        )
+        assert answer == "fixed attempt"
+        assert not (tmp_path / "a.py").exists()
+        assert len(calls["coder"]) == 2
+        assert "FRESH START" in calls["coder"][1]
+        assert "WHAT NOT TO DO" in calls["coder"][1]
+        assert "built the wrong thing entirely" in calls["coder"][1]
+        assert "ISOLATED FIX" not in calls["coder"][1]
+
+    def test_user_rejection_foundational_violation_deletes_files_and_forces_fresh_start(self, monkeypatch, tmp_path):
+        (tmp_path / "a.py").write_text("wrong approach")
+        rejection = user_gate_mod.UserRuling(
+            approved=False, feedback="FOUNDATIONAL VIOLATION: wrong structure entirely",
+            foundational_violation=True,
+        )
+        answer, calls = _run(
+            monkeypatch, root=tmp_path,
+            coder_results=["wrong attempt", "fixed attempt"],
+            tester_results=[_verdict("PASS", "ok")] * 10,
+            user_results=[rejection, user_gate_mod.UserRuling(approved=True)],
+        )
+        assert answer == "fixed attempt"
+        assert not (tmp_path / "a.py").exists()
+        assert len(calls["coder"]) == 2
+        assert "FRESH START" in calls["coder"][1]
+        assert "WHAT NOT TO DO" in calls["coder"][1]
+        assert "wrong structure entirely" in calls["coder"][1]
+
+    def test_ordinary_challenge_is_unaffected(self, monkeypatch, tmp_path):
+        """A normal (non-foundational) CHALLENGE must still get the ordinary
+        isolated-fix retry, not a restart -- no file gets deleted."""
+        (tmp_path / "a.py").write_text("mostly right")
+        answer, calls = _run(
+            monkeypatch, root=tmp_path,
+            coder_results=["attempt", "fixed"],
+            tester_results=[_verdict("CHALLENGE", "one small bug"), _verdict("PASS", "ok")],
+        )
+        assert answer == "fixed"
+        assert (tmp_path / "a.py").exists()
+        assert "ISOLATED FIX" in calls["coder"][1]
+        assert "FRESH START" not in calls["coder"][1]
+
+
 class TestTaskLevelStepFallback:
     """
     run_task must fall back to splitting the raw TASK text's own STEP/FIX/
@@ -1211,17 +1534,16 @@ class TestTaskLevelStepFallback:
 
 class TestAssetGenerationStepRouting:
     """
-    A plan step marked [GENERATE-IMAGE: ...]/[GENERATE-VIDEO: ...] (see
-    architect.parse_asset_marker) routes to Mark42-Artist/EDITH-Animator
-    instead of BleedingEdge-Coder -- these two roles are never part of
-    the fixed pipeline, only invoked when a step actually calls for them.
+    A plan step marked [GENERATE-IMAGE: ...] (see
+    architect.parse_asset_marker) routes to Mark42-Artist instead of
+    BleedingEdge-Coder -- this role is never part of the fixed pipeline,
+    only invoked when a step actually calls for it.
     """
 
     def _config_with_art_roles(self, **overrides):
         cfg = _config(**overrides)
         cfg.setdefault("role_models", {})
         cfg["role_models"]["artist"] = {"model": "flux", "base_url": "http://127.0.0.1:8090"}
-        cfg["role_models"]["animator"] = {"model": "wan", "base_url": "http://127.0.0.1:8091"}
         return cfg
 
     def test_generate_image_step_routes_to_artist_not_coder(self, monkeypatch):
@@ -1250,10 +1572,10 @@ class TestAssetGenerationStepRouting:
 
         async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
                                done_spec=None, step_desc=None, is_final_step=True, images=None,
-                               generated_asset_path=None):
+                               generated_asset_path=None, **kw):
             return _verdict("PASS", "ok")
 
-        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None):
+        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None, **kw):
             return user_gate_mod.UserRuling(approved=True)
 
         monkeypatch.setattr(squad.scout, "gather", lambda *a, **k: _async_str("no research needed"))
@@ -1277,6 +1599,57 @@ class TestAssetGenerationStepRouting:
         assert "load assets/knight.png in main.py" in coder_calls[0]
         assert "artist" in ensure_role_calls
         assert "coder" in ensure_role_calls
+
+    def test_generation_params_and_native_alpha_reach_artist_generate(self, monkeypatch):
+        """A role's --model-config "generation_params"/"native_alpha"
+        fields (see cli.squad._role_generation_params/_role_native_alpha)
+        must actually reach cli.artist.generate -- e.g. a Turbo model's
+        fixed sigma schedule and CFG value, or a model that genuinely
+        supports real alpha output instead of the chroma-key workaround."""
+        plan = "STEP 1: [GENERATE-IMAGE: pixel-art knight sprite]"
+        config = self._config_with_art_roles()
+        config["role_models"]["artist"]["generation_params"] = {
+            "custom_sigmas": [1.0, 0.5, 0.0], "guidance": {"txt_cfg": 1.0},
+        }
+        config["role_models"]["artist"]["native_alpha"] = True
+
+        seen = {}
+
+        async def fake_design(task, findings, done_spec, codebase_ctx, root, *, feedback=None, model, max_tokens, images=None):
+            return plan
+
+        async def fake_artist_generate(brief, root, *, base_url, **kw):
+            seen.update(kw)
+            return "assets/pixel-art-knight-sprite.png"
+
+        async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
+                               done_spec=None, step_desc=None, is_final_step=True, images=None,
+                               generated_asset_path=None, **kw):
+            return _verdict("PASS", "ok")
+
+        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None, **kw):
+            return user_gate_mod.UserRuling(approved=True)
+
+        async def fake_ensure_role(cfg, role):
+            pass
+
+        monkeypatch.setattr(squad.scout, "gather", lambda *a, **k: _async_str("no research needed"))
+        monkeypatch.setattr(squad.spec, "define", lambda *a, **k: _async_str("Definition of Done"))
+        monkeypatch.setattr(squad.architect, "design", fake_design)
+        monkeypatch.setattr(squad.artist, "generate", fake_artist_generate)
+        monkeypatch.setattr(squad.tester, "review", fake_review)
+        monkeypatch.setattr(squad.tester, "snapshot", lambda root: {})
+        monkeypatch.setattr(squad, "_ensure_role", fake_ensure_role)
+        monkeypatch.setattr(squad.user_gate, "review_interactive", fake_review_interactive)
+
+        asyncio.run(squad.run_task(
+            "make a sprite for the knight", "ctx", Path("/tmp"), "Python", [], None, config,
+        ))
+
+        assert seen["generation_params"] == {
+            "custom_sigmas": [1.0, 0.5, 0.0], "guidance": {"txt_cfg": 1.0},
+        }
+        assert seen["native_alpha"] is True
 
     def test_generated_asset_path_reaches_tester_review_but_not_the_coder_step(self, monkeypatch):
         """Regression this directly fixes: diagnosed live -- Hulkbuster-
@@ -1302,11 +1675,11 @@ class TestAssetGenerationStepRouting:
 
         async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
                                done_spec=None, step_desc=None, is_final_step=True, images=None,
-                               generated_asset_path=None):
+                               generated_asset_path=None, **kw):
             review_calls.append(generated_asset_path)
             return _verdict("PASS", "ok")
 
-        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None):
+        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None, **kw):
             return user_gate_mod.UserRuling(approved=True)
 
         async def fake_ensure_role(cfg, role):
@@ -1331,46 +1704,6 @@ class TestAssetGenerationStepRouting:
         assert review_calls[0] == root / "assets/pixel-art-knight-sprite.png"
         assert review_calls[1] is None  # the second (coder) step produced no asset
 
-    def test_generate_video_step_routes_to_animator_with_source_image(self, monkeypatch):
-        plan = "STEP 1: [GENERATE-VIDEO: idle breathing animation, source=assets/knight.png]"
-        config = self._config_with_art_roles()
-
-        animator_calls = []
-
-        async def fake_design(task, findings, done_spec, codebase_ctx, root, *, feedback=None, model, max_tokens, images=None):
-            return plan
-
-        async def fake_animator_animate(brief, root, *, base_url, source_image=None, **kw):
-            animator_calls.append((brief, base_url, source_image))
-            return "assets/idle-breathing-animation.webm"
-
-        async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
-                               done_spec=None, step_desc=None, is_final_step=True, images=None,
-                               generated_asset_path=None):
-            return _verdict("PASS", "ok")
-
-        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None):
-            return user_gate_mod.UserRuling(approved=True)
-
-        async def fake_ensure_role(cfg, role):
-            pass
-
-        monkeypatch.setattr(squad.scout, "gather", lambda *a, **k: _async_str("no research needed"))
-        monkeypatch.setattr(squad.spec, "define", lambda *a, **k: _async_str("Definition of Done"))
-        monkeypatch.setattr(squad.architect, "design", fake_design)
-        monkeypatch.setattr(squad.animator, "animate", fake_animator_animate)
-        monkeypatch.setattr(squad.tester, "review", fake_review)
-        monkeypatch.setattr(squad.tester, "snapshot", lambda root: {})
-        monkeypatch.setattr(squad, "_ensure_role", fake_ensure_role)
-        monkeypatch.setattr(squad.user_gate, "review_interactive", fake_review_interactive)
-
-        answer = asyncio.run(squad.run_task(
-            "animate the knight idling", "ctx", Path("/tmp"), "Python", [], None, config,
-        ))
-
-        assert answer == "assets/idle-breathing-animation.webm"
-        assert animator_calls == [("idle breathing animation", "http://127.0.0.1:8091", "assets/knight.png")]
-
     def test_produced_asset_path_is_folded_into_known_issues_for_the_next_step(self, monkeypatch):
         plan = "STEP 1: [GENERATE-IMAGE: knight sprite]\nSTEP 2: load the sprite in main.py"
         config = self._config_with_art_roles()
@@ -1391,10 +1724,10 @@ class TestAssetGenerationStepRouting:
 
         async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
                                done_spec=None, step_desc=None, is_final_step=True, images=None,
-                               generated_asset_path=None):
+                               generated_asset_path=None, **kw):
             return _verdict("PASS", "ok")
 
-        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None):
+        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None, **kw):
             return user_gate_mod.UserRuling(approved=True)
 
         async def fake_ensure_role(cfg, role):
@@ -1441,13 +1774,13 @@ class TestAssetGenerationStepRouting:
 
         async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
                                done_spec=None, step_desc=None, is_final_step=True, images=None,
-                               generated_asset_path=None):
+                               generated_asset_path=None, **kw):
             review_calls["n"] += 1
             if review_calls["n"] == 1:
                 return _verdict("CHALLENGE", "missing the required white outer ring")
             return _verdict("PASS", "ok")
 
-        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None):
+        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None, **kw):
             return user_gate_mod.UserRuling(approved=True)
 
         async def fake_ensure_role(cfg, role):
@@ -1482,10 +1815,10 @@ class TestAssetGenerationStepRouting:
 
         async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model, max_tokens,
                                done_spec=None, step_desc=None, is_final_step=True, images=None,
-                               generated_asset_path=None):
+                               generated_asset_path=None, **kw):
             return _verdict("CHALLENGE", "no asset produced")
 
-        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None):
+        async def fake_review_interactive(task, answer, verdict, root, *, vlm_model=None, done_spec=None, **kw):
             return user_gate_mod.UserRuling(approved=False, feedback="")
 
         async def fake_ask_for_more_cycles(suggestion, default):

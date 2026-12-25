@@ -39,9 +39,41 @@ class TestLoadRoleModels:
         }))
         role_models = jarvis_code._load_role_models(_args(model_config=str(cfg_path)))
         assert role_models == {
-            "gatherer": {"model": "model-a", "context": None, "base_url": None, "start_command": None, "download_url": None, "health_check_url": None},
-            "tester": {"model": "model-b", "context": 32000, "base_url": None, "start_command": None, "download_url": None, "health_check_url": None},
+            "gatherer": {"model": "model-a", "context": None, "base_url": None, "start_command": None, "download_url": None, "health_check_url": None, "generation_params": None, "native_alpha": None, "interactive_play": None},
+            "tester": {"model": "model-b", "context": 32000, "base_url": None, "start_command": None, "download_url": None, "health_check_url": None, "generation_params": None, "native_alpha": None, "interactive_play": None},
         }
+
+    def test_generation_params_and_native_alpha_are_read_from_the_file(self, tmp_path):
+        """Regression this directly fixes: these two fields were added to
+        --model-config's documented schema (see cli.squad._role_
+        generation_params/_role_native_alpha) but this loader's per-role
+        dict construction wasn't updated to read them -- they would have
+        been silently dropped before ever reaching config["role_models"],
+        even though the JSON file correctly specified them."""
+        cfg_path = tmp_path / "models.json"
+        cfg_path.write_text(json.dumps({
+            "artist": {
+                "model": "qwen-image-2.1-turbo",
+                "generation_params": {"custom_sigmas": [1.0, 0.5, 0.0], "guidance": {"txt_cfg": 1.0}},
+                "native_alpha": True,
+            },
+        }))
+        role_models = jarvis_code._load_role_models(_args(model_config=str(cfg_path)))
+        assert role_models["artist"]["generation_params"] == {
+            "custom_sigmas": [1.0, 0.5, 0.0], "guidance": {"txt_cfg": 1.0},
+        }
+        assert role_models["artist"]["native_alpha"] is True
+
+    def test_interactive_play_is_read_from_the_file(self, tmp_path):
+        """Same category of bug as generation_params/native_alpha above --
+        confirms interactive_play (cli.squad._role_interactive_play)
+        isn't silently dropped by this loader either."""
+        cfg_path = tmp_path / "models.json"
+        cfg_path.write_text(json.dumps({
+            "user": {"model": "ui-tars-7b-dpo", "interactive_play": True},
+        }))
+        role_models = jarvis_code._load_role_models(_args(model_config=str(cfg_path)))
+        assert role_models["user"]["interactive_play"] is True
 
     def test_coder_model_shortcut_overrides_the_file_for_coder_specifically(self, tmp_path):
         cfg_path = tmp_path / "models.json"
@@ -56,7 +88,7 @@ class TestLoadRoleModels:
         role_models = jarvis_code._load_role_models(
             _args(model_config=str(cfg_path), coder_model="coder-model", coder_model_context=16384))
         assert role_models == {
-            "architect": {"model": "arch-model", "context": None, "base_url": None, "start_command": None, "download_url": None, "health_check_url": None},
+            "architect": {"model": "arch-model", "context": None, "base_url": None, "start_command": None, "download_url": None, "health_check_url": None, "generation_params": None, "native_alpha": None, "interactive_play": None},
             "coder": {"model": "coder-model", "context": 16384},
         }
 

@@ -8,12 +8,32 @@ Coder (both text-only consumers of that feedback).
 Run with: python -m pytest tests/test_user_gate.py -v
 """
 import asyncio
+import json
+import subprocess
 import sys
 
 sys.path.insert(0, ".")
 
 from cli import user_gate
 from cli.tester import Verdict
+
+
+class TestAiPersonaSystemPromptOneIssueAtATime:
+    """
+    Prompt-text-only change, not otherwise testable as logic -- confirms
+    the one-issue-at-a-time instruction (per the user's explicit request:
+    a bundled multi-issue rejection causes a weaker local coder model to
+    get confused or hallucinate a fix) is actually present in the
+    headless persona's own system prompt, mirroring cli.tester.
+    _REVIEW_SYSTEM's own equivalent addition.
+    """
+
+    def test_ai_persona_instructs_a_single_issue_per_rejection(self):
+        assert "ONLY the single most important" in user_gate._AI_PERSONA_SYSTEM
+        assert "do not bundle several issues" in user_gate._AI_PERSONA_SYSTEM
+
+    def test_ai_persona_instructs_the_foundational_violation_marker(self):
+        assert "FOUNDATIONAL VIOLATION" in user_gate._AI_PERSONA_SYSTEM
 
 
 class TestParseStructuredVerdict:
@@ -72,6 +92,31 @@ class TestParseStructuredVerdict:
     def test_empty_text_returns_none(self):
         assert user_gate._parse_structured_verdict("") is None
 
+    def test_foundational_violation_marker_sets_the_flag(self):
+        """
+        Per the user's explicit request: a rejection meaning "the result
+        ignores a FOUNDATIONAL instruction" (a different approach/structure
+        entirely) must be distinguishable from an ordinary rejection, same
+        concept as cli.tester.Verdict.foundational_violation, so cli.squad
+        can delete the offending files and force a fresh start.
+        """
+        result = user_gate._parse_structured_verdict(
+            "Approve: No\nRequest changes: FOUNDATIONAL VIOLATION -- renders particle trails "
+            "instead of the required disk.\nAdditional comments: N/A")
+        assert result.foundational_violation is True
+
+    def test_ordinary_rejection_does_not_set_the_flag(self):
+        result = user_gate._parse_structured_verdict(
+            "Approve: No\nRequest changes: the score is never shown.\nAdditional comments: N/A")
+        assert result.foundational_violation is False
+
+    def test_approval_never_sets_the_flag_even_if_marker_present_elsewhere(self):
+        result = user_gate._parse_structured_verdict(
+            "Approve: Yes\nRequest changes: N/A\n"
+            "Additional comments: no FOUNDATIONAL VIOLATION risk here.")
+        assert result.approved is True
+        assert result.foundational_violation is False
+
 
 class TestLaunchForViewing:
     """
@@ -84,6 +129,11 @@ class TestLaunchForViewing:
     real, no dummy driver) so there's always a chance to see it before
     giving feedback.
     """
+
+    def setup_method(self):
+        user_gate._launched_viewer_proc = None
+
+    teardown_method = setup_method
 
     def test_single_script_gets_launched(self, tmp_path, monkeypatch):
         popen_calls = []
@@ -135,6 +185,526 @@ class TestLaunchForViewing:
         monkeypatch.setattr(user_gate.subprocess, "Popen", fake_popen)
         user_gate._launch_for_viewing(tmp_path, ["sim.py"])
         assert str(tmp_path / "venv" / "bin" / "python3") in popen_calls[0]
+
+    def test_launched_in_its_own_session_not_the_parent_s_process_group(self, tmp_path, monkeypatch):
+        """Regression this directly supports: diagnosed live -- a launched
+        window with no process group of its own gets swept into whatever
+        signal eventually ends jarvis-code's own session (closing the
+        terminal, Ctrl+C), an ABRUPT kill rather than a clean one. See
+        _stop_launched_viewer's own module-level comment for the macOS
+        "MallocStackLogging" notice this chain of fixes eliminates."""
+        kwargs_seen = {}
+
+        def fake_popen(cmd, **kwargs):
+            kwargs_seen.update(kwargs)
+            return object()
+
+        monkeypatch.setattr(user_gate.subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(user_gate.coding_agent, "find_venv", lambda root: None)
+        user_gate._launch_for_viewing(tmp_path, ["sim.py"])
+        assert kwargs_seen.get("start_new_session") is True
+
+    def test_a_still_running_previous_window_is_terminated_before_a_new_one_launches(self, tmp_path, monkeypatch):
+        """Regression this directly fixes: diagnosed live -- a task stuck
+        failing review for many cycles (e.g. "Try more cycles?" repeatedly)
+        calls review_interactive, and therefore _launch_for_viewing, ONCE
+        PER CYCLE -- each opening a brand new real window with no tracking
+        of the previous one, leaving every earlier cycle's window running
+        as an orphan. At most ONE live launched window should ever exist
+        at a time."""
+        class FakeProc:
+            def __init__(self):
+                self.terminated = False
+                self.waited = False
+            def poll(self):
+                return None if not self.terminated else 0
+            def terminate(self):
+                self.terminated = True
+            def wait(self, timeout=None):
+                self.waited = True
+
+        procs = [FakeProc(), FakeProc()]
+        calls = iter(procs)
+
+        def fake_popen(cmd, **kwargs):
+            return next(calls)
+
+        monkeypatch.setattr(user_gate.subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(user_gate.coding_agent, "find_venv", lambda root: None)
+
+        user_gate._launch_for_viewing(tmp_path, ["sim.py"])
+        first_proc = user_gate._launched_viewer_proc
+        assert first_proc is procs[0]
+        assert not first_proc.terminated
+
+        user_gate._launch_for_viewing(tmp_path, ["sim.py"])
+        assert first_proc.terminated and first_proc.waited
+        assert user_gate._launched_viewer_proc is procs[1]
+
+    def test_stop_launched_viewer_is_a_noop_when_nothing_is_running(self):
+        user_gate._launched_viewer_proc = None
+        user_gate._stop_launched_viewer()  # must not raise
+        assert user_gate._launched_viewer_proc is None
+
+    def test_stop_launched_viewer_skips_an_already_exited_process(self):
+        class FakeExitedProc:
+            def poll(self):
+                return 0  # already exited
+            def terminate(self):
+                raise AssertionError("must not terminate an already-exited process")
+
+        user_gate._launched_viewer_proc = FakeExitedProc()
+        user_gate._stop_launched_viewer()
+        assert user_gate._launched_viewer_proc is None
+
+    def test_stop_launched_viewer_falls_back_to_kill_on_terminate_failure(self):
+        class FakeStubbornProc:
+            def __init__(self):
+                self.killed = False
+            def poll(self):
+                return None
+            def terminate(self):
+                pass
+            def wait(self, timeout=None):
+                raise TimeoutError("still running")
+            def kill(self):
+                self.killed = True
+
+        proc = FakeStubbornProc()
+        user_gate._launched_viewer_proc = proc
+        user_gate._stop_launched_viewer()  # must not raise
+        assert proc.killed is True
+        assert user_gate._launched_viewer_proc is None
+
+
+class TestBuildPlayHarness:
+    """
+    _build_play_harness -- pure string builder (no subprocess), mirroring
+    cli.tester._capture_pygame_screenshots' own harness-construction
+    style. The grammar it embeds is UI-TARS's own real, documented action
+    space (confirmed against ByteDance's codes/ui_tars/prompt.py before
+    writing this): a single key press is `hotkey(key='up')`, not a
+    dedicated "press" action.
+    """
+
+    def test_harness_is_valid_python(self, tmp_path):
+        harness = user_gate._build_play_harness(
+            tmp_path / "game.py", max_steps=3, interval=0.5, base_url="http://127.0.0.1:8092",
+            model="ui-tars", task_desc="a pong game", transcript_path=tmp_path / "t.json",
+            frame_dir=tmp_path,
+        )
+        import ast
+        ast.parse(harness)  # must not raise -- a syntax error here would only ever surface live, mid-run
+
+    def test_harness_embeds_the_real_script_path_and_base_url(self, tmp_path):
+        script = tmp_path / "pong.py"
+        harness = user_gate._build_play_harness(
+            script, max_steps=4, interval=0.5, base_url="http://127.0.0.1:8092", model="ui-tars",
+            task_desc="task", transcript_path=tmp_path / "t.json", frame_dir=tmp_path,
+        )
+        assert str(script) in harness
+        assert "http://127.0.0.1:8092" in harness
+        assert "'ui-tars'" in harness
+
+    def test_harness_hotkey_action_uses_pygame_event_post(self, tmp_path):
+        """The core input-synthesis mechanism -- must inject via pygame's
+        own event queue (KEYDOWN/KEYUP), not any OS-level automation."""
+        harness = user_gate._build_play_harness(
+            tmp_path / "game.py", max_steps=3, interval=0.5, base_url="http://x", model="m",
+            task_desc="t", transcript_path=tmp_path / "t.json", frame_dir=tmp_path,
+        )
+        assert "pygame.event.post" in harness
+        assert "pygame.KEYDOWN" in harness
+        assert "pygame.KEYUP" in harness
+        assert "pygame.K_UP" in harness  # at least the up-arrow mapping must be present
+
+    def test_harness_recognizes_finished_action_as_an_early_stop(self, tmp_path):
+        harness = user_gate._build_play_harness(
+            tmp_path / "game.py", max_steps=5, interval=0.5, base_url="http://x", model="m",
+            task_desc="t", transcript_path=tmp_path / "t.json", frame_dir=tmp_path,
+        )
+        assert "'finished'" in harness
+        assert "done = True" in harness
+
+    def test_max_steps_is_embedded_as_the_loop_bound(self, tmp_path):
+        harness = user_gate._build_play_harness(
+            tmp_path / "game.py", max_steps=7, interval=0.5, base_url="http://x", model="m",
+            task_desc="t", transcript_path=tmp_path / "t.json", frame_dir=tmp_path,
+        )
+        assert "_MAX_STEPS = 7" in harness
+
+    def test_done_spec_steers_the_prompt_toward_the_actual_requirements(self, tmp_path):
+        """Per the user's explicit request: actions should be targeted at
+        verifying FRIDAY-Spec's Definition of Done, not generic poking."""
+        harness = user_gate._build_play_harness(
+            tmp_path / "game.py", max_steps=3, interval=0.5, base_url="http://x", model="m",
+            task_desc="t", transcript_path=tmp_path / "t.json", frame_dir=tmp_path,
+            done_spec="Ball must bounce off top and bottom walls.",
+        )
+        assert "Definition of Done requires" in harness
+        assert "Ball must bounce off top and bottom walls" in harness
+
+    def test_no_done_spec_falls_back_to_generic_prompt(self, tmp_path):
+        harness = user_gate._build_play_harness(
+            tmp_path / "game.py", max_steps=3, interval=0.5, base_url="http://x", model="m",
+            task_desc="t", transcript_path=tmp_path / "t.json", frame_dir=tmp_path,
+        )
+        assert "Definition of Done requires" not in harness
+        assert "decide ONE action to try next" in harness
+
+
+class TestPlayAndReport:
+    """
+    play_and_report -- runs the harness via subprocess.run (mirroring
+    cli.tester._capture_pygame_screenshots' own blocking-call convention,
+    NOT _launch_for_viewing's fire-and-forget Popen), reads back the JSON
+    transcript it wrote, and formats it into a readable report. Never
+    raises; returns None on any failure -- same best-effort posture as
+    every other sub-agent's own-failure handling in this codebase.
+    """
+
+    def test_successful_play_returns_a_formatted_report(self, tmp_path, monkeypatch):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            # Simulate the harness having written its transcript before
+            # exiting -- find the transcript path the harness embedded by
+            # re-deriving it the same way play_and_report does (captured
+            # via the harness-builder call below instead, simpler).
+            transcript_path = captured["transcript_path"]
+            transcript_path.write_text(json.dumps([
+                {"step": 0, "action_taken": "pressed up key", "frame_path": "f0.png"},
+                {"step": 1, "action_taken": "pressed down key", "frame_path": "f1.png"},
+            ]))
+            class FakeCompletedProcess:
+                returncode = 0
+            return FakeCompletedProcess()
+
+        real_builder = user_gate._build_play_harness
+        def capturing_builder(*args, **kwargs):
+            captured["transcript_path"] = kwargs["transcript_path"]
+            return real_builder(*args, **kwargs)
+
+        monkeypatch.setattr(user_gate, "_build_play_harness", capturing_builder)
+        monkeypatch.setattr(user_gate.subprocess, "run", fake_run)
+        monkeypatch.setattr(user_gate.coding_agent, "find_venv", lambda root: None)
+
+        report, _play_frame = asyncio.run(user_gate.play_and_report(
+            tmp_path, "game", model="ui-tars", base_url="http://127.0.0.1:8092"))
+
+        assert report == "Step 1: pressed up key\nStep 2: pressed down key"
+
+    def _capture_harness_base_url(self, monkeypatch):
+        """Shared setup: intercepts _build_play_harness's own kwargs (the
+        EXACT values play_and_report decided to pass through) without
+        needing a real subprocess run at all."""
+        captured = {}
+
+        def fake_build_play_harness(*args, **kwargs):
+            captured.update(kwargs)
+            return "import sys\nsys.exit(0)\n"  # trivial, does nothing
+
+        def fake_run(cmd, **kwargs):
+            class FakeCompletedProcess:
+                returncode = 0
+            return FakeCompletedProcess()  # no transcript written -- fine, we only check the URL
+
+        monkeypatch.setattr(user_gate, "_build_play_harness", fake_build_play_harness)
+        monkeypatch.setattr(user_gate.subprocess, "run", fake_run)
+        monkeypatch.setattr(user_gate.coding_agent, "find_venv", lambda root: None)
+        return captured
+
+    def test_bare_server_root_gets_the_chat_completions_path_appended(self, tmp_path, monkeypatch):
+        """Regression this directly fixes: diagnosed live -- a role
+        configured with a bare "base_url" (Mark42-Artist's own
+        convention) hit a literal 404 POSTing to that bare root,
+        since this module's own harness used to append the path ON TOP
+        of whatever was passed in blindly."""
+        captured = self._capture_harness_base_url(monkeypatch)
+        asyncio.run(user_gate.play_and_report(
+            tmp_path, "game", model="ui-tars", base_url="http://127.0.0.1:8092"))
+        assert captured["base_url"] == "http://127.0.0.1:8092/v1/chat/completions"
+
+    def test_bare_server_root_with_trailing_slash_is_handled(self, tmp_path, monkeypatch):
+        captured = self._capture_harness_base_url(monkeypatch)
+        asyncio.run(user_gate.play_and_report(
+            tmp_path, "game", model="ui-tars", base_url="http://127.0.0.1:8092/"))
+        assert captured["base_url"] == "http://127.0.0.1:8092/v1/chat/completions"
+
+    def test_already_full_chat_completions_url_is_used_as_is(self, tmp_path, monkeypatch):
+        """The OTHER real shape "user"'s own base_url can be configured
+        in: the full "/v1/chat/completions" URL review_headless's shared
+        cli.agent.set_endpoint_override path requires (see --coder-
+        base-url's own documented convention). Must NOT be mangled into
+        a doubled-up ".../v1/v1/chat/completions" by a naive strip-then-
+        reappend."""
+        captured = self._capture_harness_base_url(monkeypatch)
+        asyncio.run(user_gate.play_and_report(
+            tmp_path, "game", model="ui-tars", base_url="http://127.0.0.1:8092/v1/chat/completions"))
+        assert captured["base_url"] == "http://127.0.0.1:8092/v1/chat/completions"
+
+    def test_done_spec_is_passed_through_to_the_harness_builder(self, tmp_path, monkeypatch):
+        captured = self._capture_harness_base_url(monkeypatch)
+        asyncio.run(user_gate.play_and_report(
+            tmp_path, "game", model="ui-tars", base_url="http://127.0.0.1:8092",
+            done_spec="Ball must bounce off walls."))
+        assert captured["done_spec"] == "Ball must bounce off walls."
+
+    def test_missing_transcript_returns_none(self, tmp_path, monkeypatch):
+        def fake_run(cmd, **kwargs):
+            class FakeCompletedProcess:
+                returncode = 0
+            return FakeCompletedProcess()  # harness never wrote a transcript (crashed before exit)
+
+        monkeypatch.setattr(user_gate.subprocess, "run", fake_run)
+        monkeypatch.setattr(user_gate.coding_agent, "find_venv", lambda root: None)
+
+        report, _play_frame = asyncio.run(user_gate.play_and_report(
+            tmp_path, "game", model="ui-tars", base_url="http://127.0.0.1:8092"))
+        assert report is None
+
+    def test_empty_transcript_returns_none(self, tmp_path, monkeypatch):
+        captured = {}
+        def fake_run(cmd, **kwargs):
+            captured["transcript_path"].write_text("[]")
+            class FakeCompletedProcess:
+                returncode = 0
+            return FakeCompletedProcess()
+
+        real_builder = user_gate._build_play_harness
+        def capturing_builder(*args, **kwargs):
+            captured["transcript_path"] = kwargs["transcript_path"]
+            return real_builder(*args, **kwargs)
+
+        monkeypatch.setattr(user_gate, "_build_play_harness", capturing_builder)
+        monkeypatch.setattr(user_gate.subprocess, "run", fake_run)
+        monkeypatch.setattr(user_gate.coding_agent, "find_venv", lambda root: None)
+
+        report, _play_frame = asyncio.run(user_gate.play_and_report(
+            tmp_path, "game", model="ui-tars", base_url="http://127.0.0.1:8092"))
+        assert report is None
+
+    def test_subprocess_timeout_returns_none_not_raises(self, tmp_path, monkeypatch):
+        def fake_run(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd="x", timeout=90)
+
+        monkeypatch.setattr(user_gate.subprocess, "run", fake_run)
+        monkeypatch.setattr(user_gate.coding_agent, "find_venv", lambda root: None)
+
+        report, _play_frame = asyncio.run(user_gate.play_and_report(
+            tmp_path, "game", model="ui-tars", base_url="http://127.0.0.1:8092"))
+        assert report is None
+
+    def test_corrupt_transcript_json_returns_none_not_raises(self, tmp_path, monkeypatch):
+        captured = {}
+        def fake_run(cmd, **kwargs):
+            captured["transcript_path"].write_text("not valid json {{{")
+            class FakeCompletedProcess:
+                returncode = 0
+            return FakeCompletedProcess()
+
+        real_builder = user_gate._build_play_harness
+        def capturing_builder(*args, **kwargs):
+            captured["transcript_path"] = kwargs["transcript_path"]
+            return real_builder(*args, **kwargs)
+
+        monkeypatch.setattr(user_gate, "_build_play_harness", capturing_builder)
+        monkeypatch.setattr(user_gate.subprocess, "run", fake_run)
+        monkeypatch.setattr(user_gate.coding_agent, "find_venv", lambda root: None)
+
+        report, _play_frame = asyncio.run(user_gate.play_and_report(
+            tmp_path, "game", model="ui-tars", base_url="http://127.0.0.1:8092"))
+        assert report is None
+
+
+class TestExtractPoint:
+    """
+    _extract_point's coordinate convention and parsing robustness --
+    diagnosed live against the real qwen/qwen3-vl-4b model used for the
+    "user" role: it reports coordinates on a 0-1000 normalized scale
+    regardless of the prompt's "ABSOLUTE PIXEL" instruction, sometimes
+    drops the "key=" wrapper entirely, and (for drag) its two points used
+    to get truncated by a non-greedy action regex before ever reaching
+    this function.
+    """
+
+    def test_rescales_start_box_from_normalized_to_real_pixels(self):
+        pt = user_gate._extract_point("start_box='(500,500)'", "start_box", 1024, 768)
+        assert pt == (512, 384)
+
+    def test_rescales_bounding_box_center_from_normalized_to_real_pixels(self):
+        pt = user_gate._extract_point("start_box='(0,0,1000,1000)'", "start_box", 1024, 768)
+        assert pt == (512, 384)
+
+    def test_no_width_height_returns_raw_unscaled_numbers(self):
+        pt = user_gate._extract_point("start_box='(60,30)'", "start_box")
+        assert pt == (60, 30)
+
+    def test_bare_positional_pair_with_no_key_wrapper(self):
+        pt = user_gate._extract_point("500, 500", "start_box", 1024, 768)
+        assert pt == (512, 384)
+
+    def test_bare_positional_pair_picks_second_pair_for_end_box(self):
+        pt = user_gate._extract_point("100, 100, 500, 500", "end_box", 1024, 768)
+        assert pt == (512, 384)
+
+    def test_missing_point_returns_none(self):
+        assert user_gate._extract_point("nothing here", "start_box", 1024, 768) is None
+
+    def test_browser_action_regex_captures_full_drag_args_not_truncated(self):
+        m = user_gate._BROWSER_ACTION_RE.search(
+            "Action: drag(start_box='(100,200)', end_box='(300,400)')")
+        assert m is not None
+        assert m.group(1) == "drag"
+        p1 = user_gate._extract_point(m.group(2), "start_box", 1024, 768)
+        p2 = user_gate._extract_point(m.group(2), "end_box", 1024, 768)
+        assert p1 is not None and p2 is not None
+        assert p1 != p2
+
+
+class TestPlayAndReportBrowser:
+    """
+    play_and_report_browser -- browser-project equivalent of
+    TestPlayAndReport, for a deliverable with no .py/pygame entrypoint at
+    all. Runs against a REAL headless Chromium (Playwright, already
+    installed for this project) rather than a mocked browser -- same
+    realism level TestPlayAndReport's own real subprocess.run calls use
+    for the pygame path; only the VLM's HTTP response is faked (same
+    monkeypatch pattern test_agent_vision_fallback.py already uses for
+    httpx.AsyncClient).
+    """
+
+    def _fake_vlm_client(self, responses: list[str]):
+        """Returns each of `responses` in order (one per .post() call,
+        matching one play-step each), as a real-shaped chat-completions
+        JSON body."""
+        calls = []
+
+        class FakeResponse:
+            def __init__(self, text):
+                self._text = text
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._text}}]}
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, json=None):
+                calls.append((url, json))
+                return FakeResponse(responses[len(calls) - 1])
+
+        return FakeClient(), calls
+
+    def test_missing_page_returns_none(self, tmp_path, monkeypatch):
+        fake_client, _ = self._fake_vlm_client(["Thought: x\nAction: finished(content='x')"])
+        monkeypatch.setattr(user_gate.httpx, "AsyncClient", lambda *a, **kw: fake_client)
+
+        report, frame = asyncio.run(user_gate.play_and_report_browser(
+            tmp_path, "index.html", model="qwen-vl", base_url="http://127.0.0.1:8093"))
+        assert report is None
+        assert frame is None
+
+    def test_successful_play_clicks_a_real_button_and_reports_it(self, tmp_path, monkeypatch):
+        (tmp_path / "index.html").write_text(
+            "<html><body><button id='btn' style='position:absolute;left:10px;top:10px;"
+            "width:100px;height:40px;'>Click me</button></body></html>")
+        # The model reports coordinates normalized to a 0-1000 scale (confirmed
+        # live against the real qwen/qwen3-vl-4b), not raw pixels -- (59, 39)
+        # here rescales to (60, 30) on the real 1024x768 viewport, landing
+        # inside the button at left:10/top:10/width:100/height:40.
+        fake_client, calls = self._fake_vlm_client([
+            "Thought: click the button\nAction: click(start_box='(59,39)')",
+            "Thought: done\nAction: finished(content='button clicked fine')",
+        ])
+        monkeypatch.setattr(user_gate.httpx, "AsyncClient", lambda *a, **kw: fake_client)
+
+        report, frame = asyncio.run(user_gate.play_and_report_browser(
+            tmp_path, "index.html", model="qwen-vl", base_url="http://127.0.0.1:8093",
+            max_steps=3))
+
+        assert report is not None
+        assert "click at (60, 30)" in report
+
+    def test_hotkey_presses_a_real_key_and_reports_it(self, tmp_path, monkeypatch):
+        (tmp_path / "index.html").write_text(
+            "<html><body><div id='out'>none</div><script>"
+            "document.addEventListener('keydown', e => { document.getElementById('out').textContent = e.code; });"
+            "</script></body></html>")
+        fake_client, calls = self._fake_vlm_client([
+            "Thought: move left\nAction: hotkey(key='left')",
+            "Thought: done\nAction: finished(content='pressed left')",
+        ])
+        monkeypatch.setattr(user_gate.httpx, "AsyncClient", lambda *a, **kw: fake_client)
+
+        report, frame = asyncio.run(user_gate.play_and_report_browser(
+            tmp_path, "index.html", model="qwen-vl", base_url="http://127.0.0.1:8093",
+            max_steps=3))
+
+        assert report is not None
+        assert "pressed left key" in report
+        assert "model ended session" in report
+        assert len(calls) == 2
+        assert frame is not None and frame.is_file() and frame.stat().st_size > 0
+
+    def test_unparseable_point_is_recorded_not_raised(self, tmp_path, monkeypatch):
+        (tmp_path / "index.html").write_text("<html><body>hi</body></html>")
+        fake_client, _ = self._fake_vlm_client([
+            "Thought: hmm\nAction: click(start_box='nonsense')",
+        ])
+        monkeypatch.setattr(user_gate.httpx, "AsyncClient", lambda *a, **kw: fake_client)
+
+        report, _frame = asyncio.run(user_gate.play_and_report_browser(
+            tmp_path, "index.html", model="qwen-vl", base_url="http://127.0.0.1:8093",
+            max_steps=1))
+        assert report is not None
+        assert "unparseable point" in report
+
+    def test_bare_server_root_gets_the_chat_completions_path_appended(self, tmp_path, monkeypatch):
+        (tmp_path / "index.html").write_text("<html><body>hi</body></html>")
+        fake_client, calls = self._fake_vlm_client([
+            "Thought: done\nAction: finished(content='x')",
+        ])
+        monkeypatch.setattr(user_gate.httpx, "AsyncClient", lambda *a, **kw: fake_client)
+
+        asyncio.run(user_gate.play_and_report_browser(
+            tmp_path, "index.html", model="qwen-vl", base_url="http://127.0.0.1:8093", max_steps=1))
+        assert calls[0][0] == "http://127.0.0.1:8093/v1/chat/completions"
+
+    def test_done_spec_is_included_in_the_prompt(self, tmp_path, monkeypatch):
+        (tmp_path / "index.html").write_text("<html><body>hi</body></html>")
+        fake_client, calls = self._fake_vlm_client([
+            "Thought: done\nAction: finished(content='x')",
+        ])
+        monkeypatch.setattr(user_gate.httpx, "AsyncClient", lambda *a, **kw: fake_client)
+
+        asyncio.run(user_gate.play_and_report_browser(
+            tmp_path, "index.html", model="qwen-vl", base_url="http://127.0.0.1:8093",
+            max_steps=1, done_spec="There must be a win-state with a reset button."))
+        prompt_text = calls[0][1]["messages"][0]["content"][0]["text"]
+        assert "win-state with a reset button" in prompt_text
+
+    def test_no_playwright_returns_none(self, tmp_path, monkeypatch):
+        import builtins
+        real_import = builtins.__import__
+
+        def fake_import(name, *a, **kw):
+            if name == "playwright.async_api":
+                raise ImportError("no playwright")
+            return real_import(name, *a, **kw)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+        (tmp_path / "index.html").write_text("<html></html>")
+        report, frame = asyncio.run(user_gate.play_and_report_browser(
+            tmp_path, "index.html", model="qwen-vl", base_url="http://127.0.0.1:8093"))
+        assert report is None and frame is None
 
 
 class TestResolveFeedback:
@@ -284,14 +854,24 @@ class TestReviewHeadless:
         assert result.approved is False
         assert "score display" in result.feedback
 
-    def test_degrades_to_approved_if_llm_call_fails(self, monkeypatch):
+    def test_degrades_to_not_approved_if_llm_call_fails(self, monkeypatch):
+        """Regression this directly fixes: diagnosed live on a Pong run --
+        this used to fail OPEN (approved=True) on any exception here,
+        which meant a transient infra error during the FINAL review
+        silently rubber-stamped the task as done with zero actual
+        verification. A real bug (both spaceship paddles on the same
+        side) slipped through exactly this gap. An infra failure here is
+        not confirmation the task is broken, but it's also not
+        confirmation it's fine -- match the same conservative default
+        already used for an unparseable response."""
         async def fake_stream_llm(payload, printer=None):
             raise RuntimeError("down")
 
         monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
         result = asyncio.run(user_gate.review_headless(
             "add a button", "added it", Verdict("PASS", "ok", [], None), model="m"))
-        assert result.approved is True
+        assert result.approved is False
+        assert "down" in result.feedback
 
     def test_updates_the_live_context_counter_before_each_call(self, monkeypatch):
         """Regression: see cli.scout's identical test -- the footer's
@@ -392,6 +972,75 @@ class TestReviewHeadless:
             done_spec="- must do X\n- Out of scope: Y"))
         assert "DEFINITION OF DONE" in seen["user_msg"]
         assert "must do X" in seen["user_msg"]
+
+    def test_play_report_is_included_in_the_prompt_when_given(self, monkeypatch):
+        """play_report -- the SAME cycle's already-gathered interactive-
+        play evidence (see cli.user_gate.play_and_report), threaded
+        through rather than re-played a second time for this review."""
+        seen = {}
+
+        async def fake_stream_llm(payload, printer=None):
+            seen["user_msg"] = payload["messages"][-1]["content"]
+            return "Approve: Yes\nRequest changes: N/A\nAdditional comments: N/A", None, None
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m",
+            play_report="Step 1: pressed up arrow -- paddle moved up correctly."))
+        assert "ACTUALLY PLAYED" in seen["user_msg"]
+        assert "paddle moved up correctly" in seen["user_msg"]
+
+    def test_no_play_report_behaves_exactly_as_before(self, monkeypatch):
+        seen = {}
+
+        async def fake_stream_llm(payload, printer=None):
+            seen["user_msg"] = payload["messages"][-1]["content"]
+            return "Approve: Yes\nRequest changes: N/A\nAdditional comments: N/A", None, None
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m"))
+        assert "ACTUALLY PLAYED" not in seen["user_msg"]
+
+    def test_play_required_without_a_report_is_a_hard_rejection(self, monkeypatch):
+        """Regression this directly fixes: per the user's explicit "make
+        this mandatory" request -- in a fully unattended run, there is no
+        real human to independently verify, so this persona must never
+        approve a step it has zero confirmation was actually exercised by
+        real input. Deterministic, checked BEFORE any prompt is built or
+        the LLM consulted at all."""
+        llm_calls = []
+
+        async def fake_stream_llm(payload, printer=None):
+            llm_calls.append(payload)
+            return "Approve: Yes\nRequest changes: N/A\nAdditional comments: N/A", None, None
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        ruling = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m",
+            play_required=True, play_report=None))
+
+        assert ruling.approved is False
+        assert "did not actually run" in ruling.feedback
+        assert llm_calls == []
+
+    def test_play_required_with_a_report_proceeds_normally(self, monkeypatch):
+        """The gate must only fire on the ABSENCE of a report, not simply
+        because play was required -- a successful play attempt should
+        reach the LLM exactly like today."""
+        llm_calls = []
+
+        async def fake_stream_llm(payload, printer=None):
+            llm_calls.append(payload)
+            return "Approve: Yes\nRequest changes: N/A\nAdditional comments: N/A", None, None
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        ruling = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m",
+            play_required=True, play_report="Step 1: pressed up -- it moved."))
+
+        assert ruling.approved is True
+        assert len(llm_calls) == 1
 
     def test_still_unparseable_after_follow_up_defaults_to_not_approved(self, monkeypatch):
         """Conservative default, matching cli.tester.review's own asymmetric-
@@ -510,6 +1159,94 @@ class TestReviewHeadlessScreenshot:
         assert isinstance(content, list)
         image_blocks = [b for b in content if b.get("type") == "image_url"]
         assert len(image_blocks) == 1  # just the captured screenshot, no reference images given
+
+
+class TestOfferToSaveSkillDuringInteractiveReview:
+    """
+    Squad-side Consolidation (see cli.skills), gated on a real human
+    rejecting a result and explaining why during review_interactive --
+    deliberately NOT wired to Hulkbuster-Tester's own CHALLENGE verdict,
+    since that verdict has been wrong in practice this session; a real
+    person's own correction is the one squad-side signal trusted enough
+    to write a persistent, cross-session skill from.
+    """
+
+    def _prompts(self, monkeypatch, answers):
+        it = iter(answers)
+
+        async def fake_prompt(self, *a, **k):
+            return next(it)
+
+        monkeypatch.setattr("prompt_toolkit.PromptSession.prompt_async", fake_prompt)
+
+    def test_approving_never_offers_to_save_a_skill(self, monkeypatch, tmp_path):
+        from cli import skills
+        monkeypatch.setattr(skills, "SKILLS_ROOT", tmp_path)
+        self._prompts(monkeypatch, ["y"])  # approves immediately -- no feedback, no skill prompt
+
+        result = asyncio.run(user_gate.review_interactive(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), tmp_path, vlm_model=None))
+        assert result.approved is True
+        assert not (tmp_path / "drafts").exists()
+
+    def test_rejecting_then_declining_to_save_skips_the_skill_file(self, monkeypatch, tmp_path):
+        from cli import skills
+        monkeypatch.setattr(skills, "SKILLS_ROOT", tmp_path)
+        self._prompts(monkeypatch, ["the paddle never actually bounced the ball", ""])
+
+        result = asyncio.run(user_gate.review_interactive(
+            "build breakout", "done", Verdict("CHALLENGE", "bad", [], None), tmp_path, vlm_model=None))
+        assert result.approved is False
+        assert "paddle" in result.feedback
+        assert not (tmp_path / "drafts").exists()
+
+    def test_rejecting_naming_a_skill_then_confirming_makes_it_live(self, monkeypatch, tmp_path):
+        from cli import skills
+        monkeypatch.setattr(skills, "SKILLS_ROOT", tmp_path)
+        self._prompts(monkeypatch, [
+            "the paddle never actually bounced the ball",
+            "paddle-collision",
+            "y",
+        ])
+
+        result = asyncio.run(user_gate.review_interactive(
+            "build breakout", "done", Verdict("CHALLENGE", "bad", [], None), tmp_path, vlm_model=None))
+        assert result.approved is False
+        assert (tmp_path / "paddle-collision.md").is_file()
+        assert not (tmp_path / "drafts" / "paddle-collision.md").exists()
+        assert "paddle never actually bounced" in skills.read_skill("paddle-collision", root=tmp_path)
+
+    def test_rejecting_naming_a_skill_then_declining_confirmation_discards_the_draft(self, monkeypatch, tmp_path):
+        from cli import skills
+        monkeypatch.setattr(skills, "SKILLS_ROOT", tmp_path)
+        self._prompts(monkeypatch, [
+            "the paddle never actually bounced the ball",
+            "paddle-collision",
+            "n",
+        ])
+
+        asyncio.run(user_gate.review_interactive(
+            "build breakout", "done", Verdict("CHALLENGE", "bad", [], None), tmp_path, vlm_model=None))
+        assert not (tmp_path / "paddle-collision.md").exists()
+        assert not (tmp_path / "drafts" / "paddle-collision.md").exists()
+
+    def test_eof_while_asking_for_a_skill_name_just_skips_saving(self, monkeypatch, tmp_path):
+        from cli import skills
+        monkeypatch.setattr(skills, "SKILLS_ROOT", tmp_path)
+        answers = iter(["the paddle never actually bounced the ball"])
+
+        async def fake_prompt(self, *a, **k):
+            try:
+                return next(answers)
+            except StopIteration:
+                raise EOFError()
+
+        monkeypatch.setattr("prompt_toolkit.PromptSession.prompt_async", fake_prompt)
+
+        result = asyncio.run(user_gate.review_interactive(
+            "build breakout", "done", Verdict("CHALLENGE", "bad", [], None), tmp_path, vlm_model=None))
+        assert result.approved is False
+        assert not (tmp_path / "drafts").exists()
 
 
 class TestAskForMoreCycles:

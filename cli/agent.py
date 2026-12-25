@@ -252,6 +252,16 @@ TOOLS:
     and say so plainly if you're changing library/approach mid-task. Never ship a "best effort
     within this library's limits" result for a task with an explicit, specific visual/technical
     requirement without at least considering a better-suited tool first.
+  search_emails(query)  — search Gmail (read-only); get_email(message_id) — fetch one message's
+                            full body; create_email_draft(to, subject, body) — save a Gmail DRAFT
+                            (never sent -- there is no send tool).
+  list_calendar_events(time_min, time_max) — list Google Calendar events (read-only);
+                            get_calendar_event(event_id) — fetch one event's full details;
+                            create_calendar_event(summary, start, end, ...) — create a new event
+                            (there is no update/delete tool -- only create).
+  search_drive_files(query) — search Google Drive by filename (read-only); get_drive_file(file_id)
+                            — read a Doc/PDF/Word file's text content. Read-only (no create/update/
+                            delete tool) — adding Drive write access broke search, see its own code.
   view_image(path)      — actually LOOK at an image, GIF, or video file this task produced (a
                             plot, chart, animation, screenshot) — you are a vision-capable model
                             and can genuinely see it, not just infer from code/test output
@@ -846,6 +856,52 @@ async def _ensure_model_loaded(model: str) -> bool:
     return await _reload_model(model, reason="switching models")
 
 
+async def _lm_studio_model_size_mb(model: str) -> int | None:
+    """
+    `model`'s real on-disk size in MB, per `lms ls --json`'s own
+    `sizeBytes` field -- a precise, measured stand-in for how much memory
+    IT will need once loaded, mirroring _gguf_size_mb_from_command's same
+    role for an externally-managed server's .gguf file(s). None on any
+    parse/subprocess failure, or if `model` isn't found in the listing --
+    callers must fall back to the generic _TYPICAL_OTHER_MODEL_ESTIMATE_MB
+    in that case, the same fail-safe posture as every other best-effort
+    memory estimate in this module.
+
+    Regression this directly fixes: diagnosed live -- a 24GB machine
+    running a 30B coder model (qwen/qwen3-coder-30b, a REAL 13.9GB on
+    disk) froze hard enough to need a physical forced restart (confirmed
+    via the resulting macOS panic log's "btn_rst" cause) while running
+    the chess project. ensure_role_model's call into
+    maybe_stop_external_server was passing NO estimate at all, silently
+    defaulting to _TYPICAL_OTHER_MODEL_ESTIMATE_MB (10000, calibrated --
+    see its own comment -- for the squad's OTHER, genuinely ~6GB-class
+    models, never for the 30B coder). _safe_to_skip_teardown's headroom
+    check then badly underestimated what was actually about to load,
+    judged "safe" to skip tearing down Mark42-Artist's own already-
+    resident sd-server (itself several GB, for this session's Qwen-
+    Image-2.1-Turbo switch), and let BOTH be resident together --
+    comfortably exceeding the physical 24GB ceiling with no OS headroom
+    left at all. Passing THIS model's own real, measured size instead of
+    a one-size-fits-all guess closes that gap for any model, not just
+    today's specific one.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "lms", "ls", "--json",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        entries = json.loads(stdout.decode(errors="replace"))
+    except Exception:
+        return None
+    for entry in entries:
+        if entry.get("modelKey") == model or entry.get("path") == model:
+            size_bytes = entry.get("sizeBytes")
+            if isinstance(size_bytes, (int, float)) and size_bytes > 0:
+                return int(size_bytes) // (1024 * 1024)
+    return None
+
+
 async def ensure_role_model(model: str, context_tokens: int | None = None) -> bool:
     """
     Ensure `model` -- and ONLY `model` -- is resident, with its OWN context
@@ -871,9 +927,19 @@ async def ensure_role_model(model: str, context_tokens: int | None = None) -> bo
     model about to load (see maybe_stop_external_server/
     _safe_to_skip_teardown) -- the same adaptive one-model-at-a-time
     guarantee enforced in the other direction by ensure_external_server
-    itself.
+    itself. The headroom check is sized against `model`'s OWN real,
+    measured footprint (see _lm_studio_model_size_mb), not a generic
+    guess -- see that function's own docstring for the live crash this
+    fixes when `model` is much larger than the squad's typical ~6GB-class
+    role model (e.g. a 30B coder).
     """
-    await maybe_stop_external_server()
+    # Only pay for the `lms ls --json` lookup when there's actually an
+    # external server resident to weigh it against (mirrors maybe_stop_
+    # external_server's own early-return) -- the overwhelmingly common
+    # case of no artist role configured at all never shells out here.
+    if _external_server_proc is not None:
+        incoming_estimate_mb = await _lm_studio_model_size_mb(model) or _TYPICAL_OTHER_MODEL_ESTIMATE_MB
+        await maybe_stop_external_server(incoming_estimate_mb)
     set_context_window_floor(context_tokens)
     if await _currently_loaded_models() == {model}:
         return True
@@ -920,11 +986,10 @@ def _ensure_slot_cache_flags(start_command: list[str], port: str) -> list[str]:
     Regression this guards against: these are llama-server-specific CLI
     flags. Once other externally-managed roles started reusing this same
     start_command/lifecycle machinery for a COMPLETELY different binary
-    (sd-server, for Mark42-Artist/EDITH-Animator's image/video
-    generation -- see cli.artist/cli.animator), blindly injecting
-    llama-server's own flags into ITS start_command risked an outright
-    refusal to start on an unrecognized argument, not just a harmless
-    no-op. Only llama-server itself (identified by its own binary's
+    (sd-server, for Mark42-Artist's image generation -- see cli.artist),
+    blindly injecting llama-server's own flags into ITS start_command
+    risked an outright refusal to start on an unrecognized argument, not
+    just a harmless no-op. Only llama-server itself (identified by its own binary's
     basename) actually gets these flags; anything else passes through
     completely unmodified.
     """
@@ -941,6 +1006,46 @@ def _ensure_slot_cache_flags(start_command: list[str], port: str) -> list[str]:
     if not any(f in cmd for f in ("-np", "--parallel")):
         cmd += ["--parallel", "1"]
     return cmd
+
+
+def _missing_binary_hint(binary_path: str) -> str:
+    """
+    A FileNotFoundError spawning an external role's own start_command
+    almost always means the BINARY itself was never built on this
+    machine -- jarvis only auto-downloads missing .gguf MODEL WEIGHT
+    files (see ensure_model_files_downloaded's own docstring for why that
+    one case is handled and this one isn't: unlike a model file, there's
+    no single URL to fetch a prebuilt binary from across every OS/GPU
+    backend combination, so building from source is the only honest
+    general answer). This turns a bare "[Errno 2] No such file or
+    directory: '/path/to/sd-server'" into something that actually tells
+    the person what to go build and where to find it, instead of leaving
+    them to guess from a raw OSError.
+    """
+    name = Path(binary_path).name
+    if name == "sd-server":
+        return (
+            "[yellow]'sd-server' not found at that path -- it's a separate project "
+            "(stable-diffusion.cpp, llama.cpp's own sibling, for GGUF-quantized image/video "
+            "diffusion models) that needs to be built from source, there's no prebuilt download. "
+            "Build it with:\n"
+            "    git clone https://github.com/leejet/stable-diffusion.cpp --recursive\n"
+            "    cd stable-diffusion.cpp && cmake -B build && cmake --build build --config Release\n"
+            "then point this role's \"start_command\" in --model-config at the resulting "
+            "build/bin/sd-server. Docs: https://github.com/leejet/stable-diffusion.cpp[/]"
+        )
+    if name == "llama-server":
+        return (
+            "[yellow]'llama-server' not found at that path -- build it from llama.cpp:\n"
+            "    git clone https://github.com/ggml-org/llama.cpp\n"
+            "    cd llama.cpp && cmake -B build && cmake --build build --config Release -j\n"
+            "then point this role's \"start_command\" in --model-config at the resulting "
+            "build/bin/llama-server. Docs: https://github.com/ggml-org/llama.cpp[/]"
+        )
+    return (
+        f"[yellow]'{binary_path}' does not exist on this machine -- check this role's "
+        f"\"start_command\" path in --model-config.[/]"
+    )
 
 
 async def _save_slot_cache(base_url: str) -> None:
@@ -1034,8 +1139,77 @@ def _gguf_size_mb_from_command(command: list[str]) -> int | None:
     whether it's safe to start it alongside an already-resident LM-Studio
     model (see ensure_external_server). None if no .gguf path is found or
     any of them can't be stat'd.
+
+    NOTE: this only sums the path(s) literally named in the command. For
+    memory-SIZING purposes (as opposed to the download-existence check in
+    ensure_model_files_downloaded, which must stay narrow -- see below),
+    prefer _gguf_memory_estimate_mb instead, which also accounts for
+    llama.cpp's own multi-part shard convention.
     """
     paths = _gguf_paths_from_command(command)
+    if not paths:
+        return None
+    total = 0
+    for p in paths:
+        try:
+            total += Path(p).stat().st_size
+        except OSError:
+            return None
+    return total // (1024 * 1024)
+
+
+_GGUF_SHARD_RE = re.compile(r"^(.*)-(\d+)-of-(\d+)\.gguf$", re.IGNORECASE)
+
+
+def _expand_gguf_shards(paths: list[str]) -> list[str]:
+    """
+    Expand any multi-part GGUF path -- llama.cpp's own
+    "<name>-NNNNN-of-MMMMM.gguf" sharding convention -- to ALL of its
+    sibling shard paths (deduplicated, order preserved).
+
+    Diagnosed live: llama.cpp auto-discovers and loads every sibling
+    shard once it's handed just the first one, so a start_command naming
+    only "model-00001-of-00002.gguf" still pulls BOTH shards into memory
+    at runtime -- a real two-shard model measured at ~11.9GB (shard 1)
+    and ~10.9GB (shard 2) would otherwise be sized as if it only needed
+    the first half. Only used for memory-SIZING (see
+    _gguf_memory_estimate_mb); deliberately NOT used by
+    _gguf_paths_from_command / ensure_model_files_downloaded, since a
+    missing sibling shard there would need its own download_url to fetch
+    -- a different, unsolved problem that stays out of scope here.
+    """
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for p in paths:
+        m = _GGUF_SHARD_RE.match(p)
+        if not m:
+            if p not in seen:
+                expanded.append(p)
+                seen.add(p)
+            continue
+        prefix, total_str = m.group(1), m.group(3)
+        width = len(total_str)
+        total = int(total_str)
+        for i in range(1, total + 1):
+            sibling = f"{prefix}-{i:0{width}d}-of-{total_str}.gguf"
+            if sibling not in seen:
+                expanded.append(sibling)
+                seen.add(sibling)
+    return expanded
+
+
+def _gguf_memory_estimate_mb(command: list[str]) -> int | None:
+    """
+    Like _gguf_size_mb_from_command, but expands multi-part shards first
+    (_expand_gguf_shards) -- the right estimate for "how much memory will
+    this model ACTUALLY need resident", used by ensure_external_server's
+    own _safe_to_skip_teardown check (the real guard against two full
+    models being resident at once -- see that function's docstring).
+    None if no .gguf path is found or any shard can't be stat'd (e.g. a
+    sibling that doesn't exist on disk -- fails safe, same posture as
+    _gguf_size_mb_from_command).
+    """
+    paths = _expand_gguf_shards(_gguf_paths_from_command(command))
     if not paths:
         return None
     total = 0
@@ -1305,9 +1479,9 @@ async def ensure_external_server(base_url: str, start_command: list[str],
     llama-server-shaped `base_url` ending in "/chat/completions" and
     checks its sibling "/models" endpoint; this does NOT hold for a role
     on a completely different external engine (e.g. stable-diffusion.cpp's
-    `sd-server`, used by Mark42-Artist/EDITH-Animator for image/video
-    generation -- see cli.artist/cli.animator), whose own readiness
-    endpoint has a different shape entirely (e.g. "/sdcpp/v1/capabilities").
+    `sd-server`, used by Mark42-Artist for image generation -- see
+    cli.artist), whose own readiness endpoint has a different shape
+    entirely (e.g. "/sdcpp/v1/capabilities").
     Required for any non-llama-server external role; the Coder's own
     config needs no change (omitting it keeps today's default behavior).
     """
@@ -1319,7 +1493,7 @@ async def ensure_external_server(base_url: str, start_command: list[str],
     if not await ensure_model_files_downloaded(start_command, download_url):
         return False
     await stop_external_server()
-    own_estimate_mb = _gguf_size_mb_from_command(start_command) or _TYPICAL_OTHER_MODEL_ESTIMATE_MB
+    own_estimate_mb = _gguf_memory_estimate_mb(start_command) or _TYPICAL_OTHER_MODEL_ESTIMATE_MB
     if await _safe_to_skip_teardown(own_estimate_mb):
         console.print("  [dim]keeping LM Studio's model loaded -- enough memory headroom to start "
                        "the external coder server alongside it[/]")
@@ -1411,6 +1585,8 @@ async def _start_external_server_process(base_url: str, start_command: list[str]
             _external_server_base_url = base_url
         except Exception as e:
             console.print(f"  [bold red]failed to start external server: {e}[/]")
+            if isinstance(e, FileNotFoundError):
+                console.print(f"  {_missing_binary_hint(augmented_command[0])}")
             _external_server_proc = None
             _external_server_key = None
             _external_server_base_url = None
@@ -1735,6 +1911,35 @@ def _looks_repetitive(buf: str, tail_len: int = 30, window_mult: int = 6,
     return tail.count(needle) >= min_repeats
 
 
+_DIGIT_RUN_RE = re.compile(r"\d+")
+
+
+def _looks_structurally_repetitive(buf: str, tail_len: int = 60, window_mult: int = 6,
+                                    min_repeats: int = 3) -> bool:
+    """
+    Like _looks_repetitive, but normalizes every run of digits to a single
+    '#' placeholder before comparing -- catches a degenerate loop that
+    repeats the SAME sentence template with only its numbers changing each
+    time, which exact-substring matching never sees as a repeat since the
+    literal digits differ on every occurrence.
+
+    Diagnosed live: Hulkbuster-Tester's CHALLENGE verdict for a win-screen
+    asset degenerated into "The text is 250 pixels from the top, but the
+    halo is 20 pixels from the top. The text is 260 pixels from the top,
+    but the halo is 10 pixels from the top. ..." -- apparently forever (the
+    call was only stopped by hand, after 13+ hours and no read timeout --
+    see _stream_llm's own regression comment on why that timeout was
+    deliberately removed). _looks_repetitive's tail/window check never
+    fired because the actual numbers never recurred verbatim, even though
+    the surrounding template text was identical almost every single time.
+    Collapsing digit runs first turns that into an exact repeat the same
+    cheap tail-matching logic already catches.
+    """
+    normalized = _DIGIT_RUN_RE.sub("#", buf)
+    return _looks_repetitive(normalized, tail_len=tail_len, window_mult=window_mult,
+                              min_repeats=min_repeats)
+
+
 def _has_image_content(messages: list[dict]) -> bool:
     return any(
         isinstance(m.get("content"), list)
@@ -1779,6 +1984,12 @@ def _strip_images(messages: list[dict]) -> list[dict]:
 # the first attempt, regardless of where they came from -- no more
 # wasted round-trips, and no need to mutate the caller's own history.
 _known_no_vision_models: set[str] = set()
+
+# Matches chat-template control tokens (e.g. "<|im_start|>", "<|im_end|>",
+# "<|endoftext|>") that can leak verbatim into visible content on some
+# backend/model combinations -- see the strip right before _stream_llm's
+# return below.
+_CHAT_TEMPLATE_LEAK_RE = re.compile(r"<\|[a-zA-Z0-9_]+\|>")
 
 
 async def _stream_llm(
@@ -1825,6 +2036,17 @@ async def _stream_llm(
     auto-reloads the model (see _reload_model) if it crashed mid-stream.
     """
     payload = {**payload, "stream": True}
+    # Ask llama.cpp (LM Studio's own backend, and any raw llama-server
+    # external role) to reuse its KV cache against the longest matching
+    # prefix of the PREVIOUS request on this slot, instead of re-running
+    # the entire prompt (system prompt + codebase context + conversation
+    # so far) through prefill from scratch on every single round. Every
+    # squad role's own system prompt + grounding context is byte-identical
+    # across its own successive rounds within one turn (only the tail --
+    # new tool results, the next user/assistant turn -- actually changes),
+    # so this is a real, large prefill-time win whenever it's honored, and
+    # a harmless no-op field on any backend that ignores unknown keys.
+    payload.setdefault("cache_prompt", True)
     if (payload.get("model") in _known_no_vision_models
             and _has_image_content(payload["messages"])):
         # This exact model already proved it has no vision support (see
@@ -1958,10 +2180,36 @@ async def _stream_llm(
                         # larger scale (not a change to the tuned default)
                         # catches exactly this without touching that
                         # delicate balance.
+                        # Regression #3: diagnosed live -- a CHALLENGE verdict
+                        # degenerated into the SAME sentence template repeated
+                        # with only its numbers changing each time ("The text
+                        # is 250 pixels from the top... 260 pixels... 400
+                        # pixels..."), which neither of the two checks above
+                        # ever catches since the literal digits never recur
+                        # verbatim. _looks_structurally_repetitive normalizes
+                        # digit runs away first so the repeated template
+                        # itself becomes an exact match.
+                        # Regression #4: diagnosed live -- UI-TARS-7B-DPO (the
+                        # headless Rescue-User persona) repeated an identical
+                        # ~376-char block ("<image of a cartoon robot
+                        # mascot...>\n\nApprove: Yes\n\nRequest changes:
+                        # N/A\n\nAdditional comments: N/A") roughly 50 times
+                        # verbatim before finally being cut off by max_tokens
+                        # -- a REPEAT UNIT LARGER than even the 480-char
+                        # window the Regression-#1 fix added (480/376 ≈ 1.27,
+                        # not enough room for a 2nd full repeat to land
+                        # inside that window), so it silently evaded both
+                        # existing checks the exact same way Regression #1's
+                        # own case once evaded the tuned default. Same fix
+                        # shape again: a THIRD call at a yet-larger scale,
+                        # still without touching the two tuned defaults above.
                         if (delta.get("content") or delta.get("reasoning_content")) \
                                 and (_looks_repetitive(content_buf)
                                      or _looks_repetitive(content_buf, tail_len=120,
-                                                           window_mult=4, min_repeats=2)):
+                                                           window_mult=4, min_repeats=2)
+                                     or _looks_repetitive(content_buf, tail_len=300,
+                                                           window_mult=3, min_repeats=2)
+                                     or _looks_structurally_repetitive(content_buf)):
                             # Abort the stream now instead of waiting out the
                             # full token budget — diagnosed live: one round
                             # stuck like this burned 600+ seconds generating
@@ -2069,6 +2317,15 @@ async def _stream_llm(
                 final_content = content_buf[-real_content_len:]
             else:
                 final_content = content_buf
+            # Diagnosed live (jarvis-voice Drive test, 2/10 loops): raw
+            # chat-template special tokens (e.g. "<|im_start|>user") leaked
+            # into otherwise-normal visible content, corrupting those
+            # replies -- a backend/chat-template mismatch on this
+            # particular model, not something the prompt controls. Strip
+            # defensively rather than surfacing an answer with stray
+            # control tokens in the middle of it.
+            if final_content:
+                final_content = _CHAT_TEMPLATE_LEAK_RE.sub("", final_content).strip()
             # Visible terminal output was already printed by printer.write().
             return final_content, tool_calls, stall_reason
         except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.ConnectError, RuntimeError) as exc:
@@ -2177,15 +2434,39 @@ async def _stream_llm(
                 # burning the whole cycle budget on an attempt that could
                 # never possibly succeed. jarvis doesn't start, stop, or
                 # otherwise manage that server's lifecycle, so there is
-                # nothing to reload here -- report the failure honestly
-                # instead of pretending a fix was attempted.
+                # nothing to reload here.
                 if LMSTUDIO_URL != _DEFAULT_LMSTUDIO_URL:
-                    console.print(f"  [bold red]external server at {LMSTUDIO_URL} errored "
+                    # Regression, diagnosed live on a Pong run: this used to
+                    # raise immediately on the FIRST error, no retry at all.
+                    # A transient "Compute error" (500) from the external
+                    # llama-server mid-review hit this, propagated straight
+                    # out of tester.review()/user_gate.review_headless(),
+                    # and BOTH of those callers fail OPEN on any exception
+                    # (tester.review -> Verdict("PASS", "...itself failed to
+                    # run..."), review_headless -> UserRuling(approved=True))
+                    # -- so one transient blip during the FINAL step's
+                    # review silently rubber-stamped the task as done with
+                    # zero actual verification ever having run. A real bug
+                    # (both paddles rendered on the same side) slipped
+                    # through this exact gap. Since reloading isn't possible
+                    # here, the only thing worth trying is a plain retry of
+                    # the SAME request after a short pause -- confirmed live
+                    # the external server often recovers on its own within
+                    # seconds (a fresh PID appears). Reuse the same 5-attempt
+                    # budget the rest of this loop already has instead of a
+                    # separate counter.
+                    if _attempt >= 4:
+                        console.print(f"  [bold red]external server at {LMSTUDIO_URL} errored "
+                                       f"({detail}) — jarvis does not manage this server's lifecycle "
+                                       f"and it did not recover after retrying[/]")
+                        if owns_printer:
+                            active_printer.finish()
+                        raise
+                    console.print(f"  [bold yellow]⚠ external server at {LMSTUDIO_URL} errored "
                                    f"({detail}) — jarvis does not manage this server's lifecycle, "
-                                   f"so it cannot be reloaded automatically[/]")
-                    if owns_printer:
-                        active_printer.finish()
-                    raise
+                                   f"retrying in case it recovers on its own ({_attempt + 1}/5)…[/]")
+                    await asyncio.sleep(5.0)
+                    continue
                 reloaded = await _reload_model(payload["model"], reason=f"model crashed ({detail})")
                 if not reloaded:
                     # Regression: this return value used to be discarded

@@ -8,24 +8,23 @@ file, or API that doesn't actually exist.
 
 Also decides, per step, whether BleedingEdge-Coder should implement it in
 code, or whether it's really an ASSET to generate -- new game art
-(sprites, backgrounds, textures) or an existing image animated -- in
-which case the step is marked `[GENERATE-IMAGE: ...]`/`[GENERATE-VIDEO:
-...]` (see parse_asset_marker) and cli.squad routes it to Mark42-Artist/
-EDITH-Animator instead, same optional/situational basis as those two
-sub-agents generally -- see their own module docstrings (cli.artist/
-cli.animator) for why this never touches the fixed six-stage pipeline.
-This decision is made PROACTIVELY, by Architect alone, inferred from
-FRIDAY-Spec's Definition of Done (its own "Visual assets:" line, when
-present) or directly from the task when that line is absent -- NOT only
-when the task explicitly asks for generated art. Diagnosed live: a plain
-"build a Mario-style platformer" task, with no mention of sprites, never
-produced a single GENERATE-IMAGE step across two full plans (8 steps, then
-a 16-step redesign) -- Architect consistently fell back to drawing every
-entity (player, goomba, pipe, flagpole) as a same-colored code primitive,
+(sprites, backgrounds, textures) -- in which case the step is marked
+`[GENERATE-IMAGE: ...]` (see parse_asset_marker) and cli.squad routes it
+to Mark42-Artist instead, same optional/situational basis as that
+sub-agent generally -- see its own module docstring (cli.artist) for why
+this never touches the fixed six-stage pipeline. This decision is made
+PROACTIVELY, by Architect alone, inferred from FRIDAY-Spec's Definition of
+Done (its own "Visual assets:" line, when present) or directly from the
+task when that line is absent -- NOT only when the task explicitly asks
+for generated art. Diagnosed live: a plain "build a Mario-style
+platformer" task, with no mention of sprites, never produced a single
+GENERATE-IMAGE step across two full plans (8 steps, then a 16-step
+redesign) -- Architect consistently fell back to drawing every entity
+(player, goomba, pipe, flagpole) as a same-colored code primitive,
 including goomba/flagpole literally sharing the ground's own brown
 rectangle, making them invisible against it. The branching between
-BleedingEdge-Coder/Mark42-Artist/EDITH-Animator stays entirely HERE (in
-Architect's plan), never delegated to BleedingEdge-Coder or cli.squad.
+BleedingEdge-Coder/Mark42-Artist stays entirely HERE (in Architect's
+plan), never delegated to BleedingEdge-Coder or cli.squad.
 """
 from __future__ import annotations
 
@@ -135,8 +134,39 @@ as one giant step: BOTH make the task impossible to actually finish within budge
 Format EVERY step as its own line starting with "STEP <n>: " (e.g. "STEP 1: ..."), in the order they
 must be done. Describe what to do in each step -- do not write the full implementation yourself.
 
+⚠ A PLAN IS ONLY COMPLETE IF IT ACTUALLY BUILDS THE THING ASKED FOR -- diagnosed live: a plan that
+spent its ENTIRE step budget generating sprite art, with no step that ever wrote the actual game loop/
+physics/rendering those sprites belong in, was accepted as "done" purely because every individual step
+in it succeeded. Generating pixels is never the deliverable by itself WHEN THE TASK ASKED FOR A PROGRAM
+that uses them -- a working program that uses them is. Before you finalize your plan, check it against
+this: does it include at least one CODE step that actually writes/assembles the real, runnable
+application the Definition of Done describes (the main loop, the physics, the rendering, the win/lose
+condition -- whatever makes it an actual functioning program, not just a step that loads an already-
+produced asset)? If your step budget feels tight and you're tempted to spend every step on art, that is
+a sign to SHRINK the art (merge minor sprites into one sheet, as described below), never to drop the
+step that makes the program actually work. A plan that ends after generating assets, with no step
+building the program itself, is wrong regardless of how good the art turns out -- always include that
+step, even if it means fewer or simpler sprites.
+
+EXCEPTION -- when the task's OWN deliverable IS a generated image and nothing else (FRIDAY-Spec's
+checklist says so directly, e.g. an "- Output: a single generated image..." item with no application/UI
+requested, or the task itself explicitly says something like "just generate an image... that's it"): do
+NOT invent an application, window, or viewer to wrap it in -- the task never asked for one, and adding
+one is scope creep, not thoroughness. A plan consisting of exactly one GENERATE-IMAGE step is a
+complete, correct plan for that task. The rule above only applies when the Definition of Done (or the
+task) actually describes a program/app that should use the asset.
+
 ⚠ GENERATED GAME ART -- a step is NOT always code, and deciding this is YOUR job, not something you
-wait to be told explicitly. If {spec.CODENAME}'s Definition of Done includes a "Visual assets:" line
+wait to be told explicitly. EXCEPTION FIRST, before any inference below: if the task's OWN wording
+explicitly says to use plain/primitive shapes (e.g. "use plain pygame rectangles/shapes", "no external
+image assets needed", "no sprites/images needed") for the entities in question, that explicit
+instruction WINS outright -- do not plan any GENERATE-IMAGE step for them, and do not second-guess it
+via the "distinct entities" inference below. Diagnosed live: a task said "use plain pygame rectangles
+for the player and blocks, no external image assets needed" and the plan still generated
+GENERATE-IMAGE steps for both, which then hard-failed every retry (no "artist" entry configured) and
+burned the whole cycle budget on something no amount of retrying could ever fix -- an explicit
+instruction about HOW to render something is not ambiguous, infer-from-context territory. If
+{spec.CODENAME}'s Definition of Done includes a "Visual assets:" line
 (it adds one whenever the task has distinct, named visual entities to tell apart), that line names
 exactly which entities need real generated sprite art -- design to it directly. If it does NOT include
 one (a degraded/unavailable spec, or an older-format DoD), infer it yourself from the task: does the
@@ -151,8 +181,6 @@ shape+color (e.g. a goomba and a flagpole both drawn as a plain brown rectangle)
 confuse (plain ground/floor tiles, a solid-color wall or platform, a score number, a HUD bar) are fine
 as code-drawn primitives and do NOT need art.
   STEP <n>: [GENERATE-IMAGE: <short, concrete art brief -- subject, style, size/aspect if it matters>]
-  STEP <n>: [GENERATE-VIDEO: <short, concrete brief>, source=<relative path to an existing image to
-  animate, from an earlier step or the task's own attachments -- or omit entirely for text-to-video>]
 Mark42-Artist generates every image on a solid green background specifically so it can be removed
 afterward (a real alpha-transparency step, not a drawing convention) -- NEVER describe a sprite's own
 color as green, and prefer SATURATED colors over white/pale/washed-out ones for the sprite's main body
@@ -176,9 +204,15 @@ step must name the EXACT file path the art step will produce (Mark42-Artist save
 "assets/<slug-of-the-brief>.png" -- derive the slug the same way: lowercase, non-alphanumeric runs
 collapsed to single hyphens, truncated to ~60 chars). A normal code step that LOADS a generated asset
 (e.g. "load assets/goomba.png and blit it at...") stays a plain code step -- only the step that
-actually PRODUCES the asset file gets the GENERATE-IMAGE/VIDEO marker. Use GENERATE-VIDEO only when the
-task itself asks for animation/video, or an earlier step in THIS plan already produced an image that a
-later step should turn into a short animated clip -- it is not a default the way sprite art is.
+actually PRODUCES the asset file gets the GENERATE-IMAGE marker.
+
+⚠ A GENERATED SPRITE'S SAVED FILE IS NOT NECESSARILY AT THE EXACT PIXEL SIZE YOU NAMED IN ITS BRIEF --
+Mark42-Artist generates at a larger working resolution for quality regardless of any "NxN" you mention
+(it's a hint for proportions/aspect ratio, not a literal output-size guarantee). If a step needs a
+sprite at a SPECIFIC gameplay size, the CODE step that loads it must say so explicitly and resize it
+there -- e.g. "load assets/ball.png, then pygame.transform.smoothscale(image, (32, 32)) before use" --
+never assume the raw file already matches. This is a completely standard, always-available pygame
+function -- do not invent a custom scaling utility or treat this as something that needs research.
 
 ⚠ IF THE TASK ALREADY CONTAINS EXACT CODE TO APPLY (an old_string/new_string pair, a "replace it with
 exactly:" block, or any other verbatim snippet): your step must say "Apply the exact old_string/
@@ -333,7 +367,27 @@ _STEP_RE = re.compile(
 
 
 _BUNDLED_LINE_RE = re.compile(
-    r'^[-*\d.)\s]*(?:Fix|Add|Remove|Change|Draw|Update|Implement|Make|Ensure|Replace)\b[^\n]{0,60}[-:]\s',
+    # Leading-char class includes ":" (a stray/redundant colon, e.g. the
+    # architect echoing "STEP n:" formatting into each bundled line too)
+    # alongside the usual bullet punctuation -- same _STEP_RE-style "tolerate
+    # the small model's formatting slop" philosophy. Verb list includes the
+    # SAME asset-generation verbs _ASSET_FALLBACK_RE recognizes (Generate/
+    # Create/Produce/Design/Animate, Draw already shared). No longer requires
+    # a trailing "-"/":" separator after the verb clause -- diagnosed live: a
+    # plan step bundled "Generate ball sprite (circular with reflection/
+    # shine)" and "Generate left spaceship sprite (retro-futuristic, facing
+    # right)" as two lines in ONE step, neither using a dash/colon separator
+    # at all (just a parenthetical detail), so the old mandatory `[-:]\s`
+    # tail never matched either line and this regex's old verb list (code-
+    # fix verbs only) ALSO never covered "Generate" -- parse_asset_marker
+    # then saw one confused two-sprite brief instead of two separate,
+    # correctly-routed per-sprite asset steps. The all(...) check in
+    # _split_bundled_step (every line must independently match) is still
+    # the real safety guard against misfiring on one instruction plus
+    # supporting prose -- the length cap here just keeps a single match
+    # from swallowing an unrelated multi-sentence paragraph.
+    r'^[-*\d.):\s]*(?:Fix|Add|Remove|Change|Draw|Update|Implement|Make|Ensure|Replace|'
+    r'Generate|Create|Produce|Design|Animate)\b[^\n]{0,80}$',
     re.IGNORECASE,
 )
 
@@ -406,7 +460,7 @@ def parse_steps(plan: str, max_steps: int = _MAX_STEPS) -> list[str]:
 
 
 _ASSET_MARKER_RE = re.compile(
-    r"\[GENERATE-(IMAGE|VIDEO)\s*:\s*(.+?)(?:,\s*source\s*=\s*([^\]]+?))?\s*\]",
+    r"\[GENERATE-IMAGE\s*:\s*(.+?)\s*\]",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -421,7 +475,14 @@ _ASSET_MARKER_RE = re.compile(
 # creation verb and naming a concrete art-asset noun -- same "tolerate the small model's formatting
 # slop, not its reasoning" philosophy as _STEP_RE's markdown tolerance / cli.agent's _DONE_RE.
 _ASSET_FALLBACK_RE = re.compile(
-    r"^[ \t]*(?:Generate|Create|Draw|Produce|Design|Animate)\b[^\n]{0,80}?\b"
+    # Leading-char class tolerates a stray ":" (e.g. the architect echoing
+    # "STEP n:" formatting into the line itself, or a bundled-line split --
+    # see _BUNDLED_LINE_RE -- leaving its own leading colon behind) alongside
+    # plain whitespace, same _STEP_RE-style formatting-slop tolerance.
+    # Diagnosed live: "Generate ball sprite (circular with reflection/
+    # shine)" -- a perfectly matching asset line -- failed this exact check
+    # purely because it was prefixed with ": " rather than bare whitespace.
+    r"^[ \t:]*(?:Generate|Create|Draw|Produce|Design)\b[^\n]{0,80}?\b"
     r"(?:sprite|pixel art|artwork|icon(?:s)?|texture|background image)\b",
     re.IGNORECASE,
 )
@@ -430,39 +491,36 @@ _ASSET_FALLBACK_RE = re.compile(
 _CODE_SIGNAL_RE = re.compile(r"\b(?:class|def|\.py|function|import|loop)\b", re.IGNORECASE)
 
 
-def parse_asset_marker(step_text: str) -> tuple[str, str, str | None] | None:
+def parse_asset_marker(step_text: str) -> str | None:
     """
-    Recognize a step marked as asset generation (see _SYSTEM's "GENERATED
-    GAME ART" section: "STEP n: [GENERATE-IMAGE: brief]" / "STEP n:
-    [GENERATE-VIDEO: brief, source=path]") rather than ordinary code for
-    BleedingEdge-Coder. Falls back to _ASSET_FALLBACK_RE (see its own
-    docstring) when the literal bracket marker isn't present but the
-    step's title still unambiguously describes generating art.
+    Recognize a step marked as IMAGE asset generation (see _SYSTEM's
+    "GENERATED GAME ART" section: "STEP n: [GENERATE-IMAGE: brief]")
+    rather than ordinary code for BleedingEdge-Coder. Falls back to
+    _ASSET_FALLBACK_RE (see its own docstring) when the literal bracket
+    marker isn't present but the step's title still unambiguously
+    describes generating art.
 
-    Returns ("image", brief, None) for GENERATE-IMAGE, or ("video",
-    brief, source_path_or_None) for GENERATE-VIDEO (source is the
-    relative path to an existing image to animate -- image-to-video --
-    or None for text-to-video); None for a normal code step (no marker
-    and no fallback match).
+    Returns the brief string for an asset-generation step, None for a
+    normal code step (no marker and no fallback match).
 
     cli.squad.run_task's step loop checks this BEFORE its existing
     BleedingEdge-Coder routing -- a step with no marker falls straight
     through unaffected, so this is a pure addition, not a behavior change
-    for any plan that never uses these markers (the overwhelming common
+    for any plan that never uses this marker (the overwhelming common
     case: most tasks need code, not generated art).
     """
     m = _ASSET_MARKER_RE.search(step_text)
     if m:
-        kind = "image" if m.group(1).upper() == "IMAGE" else "video"
-        brief = m.group(2).strip()
-        source = m.group(3).strip() if m.group(3) else None
-        return (kind, brief, source)
+        return m.group(1).strip()
 
     stripped = step_text.strip()
     if not stripped:
         return None
     first_line = stripped.splitlines()[0]
     if _ASSET_FALLBACK_RE.search(first_line) and not _CODE_SIGNAL_RE.search(first_line):
-        kind = "video" if re.search(r"\bvideo\b|\banimat", first_line, re.IGNORECASE) else "image"
-        return (kind, stripped, None)
+        # Strip a stray leading colon/bullet (the same formatting slop
+        # _ASSET_FALLBACK_RE now tolerates when MATCHING, see its own
+        # comment) from the brief itself -- it's harmless noise in an
+        # image-generation prompt, not worth passing through verbatim.
+        return stripped.lstrip(": \t-*")
     return None

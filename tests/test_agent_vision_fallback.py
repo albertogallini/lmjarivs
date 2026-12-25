@@ -244,7 +244,11 @@ class TestStreamLlmVisionFallback:
         name `lms` has never heard of (not one LM Studio manages) -- always
         failed, burning the whole cycle budget 3 times over on an attempt
         that could never possibly succeed. With the endpoint overridden,
-        _stream_llm must raise immediately instead of calling _reload_model.
+        _stream_llm must never call _reload_model -- it instead retries the
+        same request a bounded number of times (see
+        test_externally_managed_server_retries_then_recovers) and finally
+        raises once that budget is exhausted, since a persistent error
+        really is unrecoverable here.
         """
         import httpx
 
@@ -284,6 +288,10 @@ class TestStreamLlmVisionFallback:
             return True
 
         monkeypatch.setattr(agent, "_reload_model", fake_reload)
+        # Don't actually wait out the real 5s-per-retry backoff in a test.
+        async def _no_sleep(*a, **kw):
+            return None
+        monkeypatch.setattr(agent.asyncio, "sleep", _no_sleep)
         agent.set_endpoint_override("http://127.0.0.1:8089/v1/chat/completions")
         try:
             payload = {"model": "coder-external", "max_tokens": 50,
@@ -293,6 +301,99 @@ class TestStreamLlmVisionFallback:
         finally:
             agent.set_endpoint_override(None)
         assert reload_calls == []
+
+    def test_externally_managed_server_retries_then_recovers(self, monkeypatch):
+        """
+        Regression this directly fixes: diagnosed live on a Pong run --
+        the external play-testing server returned a transient "Compute
+        error" (500) exactly once during the squad's FINAL review, and
+        the old code raised immediately on that first error with no
+        retry at all. Both callers up the stack (cli.tester.review and
+        cli.user_gate.review_headless) fail open/closed on that exception
+        without ever knowing the error might have been transient, so the
+        task got silently approved (or redesigned) with zero actual
+        verification having run -- a real bug (both spaceship paddles
+        rendered on the same side) slipped through exactly this gap.
+        Since the server is externally managed, reloading isn't possible,
+        but a plain retry of the same request after a short pause is --
+        confirmed live the external server often recovers within seconds.
+        """
+        import httpx
+
+        class FakeFailResponse:
+            status_code = 500
+            text = '{"error":{"message":"Compute error."}}'
+
+            async def aread(self):
+                return None
+
+            def raise_for_status(self):
+                raise httpx.HTTPStatusError("500", request=None, response=self)
+
+        class FakeFailCtx:
+            async def __aenter__(self):
+                return FakeFailResponse()
+
+            async def __aexit__(self, *a):
+                return False
+
+        class FakeOkCtx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            @property
+            def status_code(self):
+                return 200
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_lines(self):
+                for line in (
+                    'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":null}]}',
+                    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+                    "data: [DONE]",
+                ):
+                    yield line
+
+        calls = []
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            def stream(self, method, url, json=None, **kw):
+                calls.append(1)
+                return FakeFailCtx() if len(calls) == 1 else FakeOkCtx()
+
+        monkeypatch.setattr(agent.httpx, "AsyncClient", lambda *a, **kw: FakeClient())
+
+        reload_calls = []
+
+        async def fake_reload(*a, **kw):
+            reload_calls.append((a, kw))
+            return True
+
+        monkeypatch.setattr(agent, "_reload_model", fake_reload)
+        async def _no_sleep(*a, **kw):
+            return None
+        monkeypatch.setattr(agent.asyncio, "sleep", _no_sleep)
+        agent.set_endpoint_override("http://127.0.0.1:8092/v1/chat/completions")
+        try:
+            payload = {"model": "ui-tars-7b-dpo", "max_tokens": 50,
+                       "messages": [{"role": "user", "content": "do the task"}]}
+            text, _, _ = asyncio.run(agent._stream_llm(payload))
+        finally:
+            agent.set_endpoint_override(None)
+        assert text == "ok"
+        assert len(calls) == 2  # failed once, recovered on retry
+        assert reload_calls == []  # never tried `lms load` on an external server
 
     def test_connect_error_to_a_dead_external_server_is_reported_not_raw_raised(self, monkeypatch):
         """
@@ -330,6 +431,10 @@ class TestStreamLlmVisionFallback:
             return True
 
         monkeypatch.setattr(agent, "_reload_model", fake_reload)
+
+        async def _no_sleep(*a, **kw):
+            return None
+        monkeypatch.setattr(agent.asyncio, "sleep", _no_sleep)
         agent.set_endpoint_override("http://127.0.0.1:8089/v1/chat/completions")
         try:
             payload = {"model": "coder-external", "max_tokens": 50,

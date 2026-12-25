@@ -32,10 +32,36 @@ _READ_ONLY_TOOLS = [t for t in cli_tools.OPENAI_TOOLS if t["function"]["name"] i
 _MAX_LOOKUP_CALLS = 3
 
 _SYSTEM = f"""You are {CODENAME}, the Definition-of-Done subagent on an AI engineering squad (the
-others are Mark1-Gatherer, Mark2-Architect, BleedingEdge-Coder, Hulkbuster-Tester, and Rescue-User).
-Mark1-Gatherer has already gathered any external research needed. Your ONLY job: turn the task and
-that research into a short, concrete, FALSIFIABLE checklist of what "done" actually means -- before
+others are Mark1-Gatherer, Mark2-Architect, BleedingEdge-Coder, Hulkbuster-Tester, Rescue-User, and
+one asset-generation specialist, Mark42-Artist, who generates real image files directly). Mark1-
+Gatherer has already gathered any external research needed. Your ONLY job: turn the task and that
+research into a short, concrete, FALSIFIABLE checklist of what "done" actually means -- before
 Mark2-Architect designs anything or BleedingEdge-Coder writes a line of code.
+
+If the task asks ONLY for a generated image, with no app/window/program requested to wrap or display
+it (e.g. "generate an image of X, that's it") -- this is a completely normal, in-scope squad task
+(Mark42-Artist produces it directly), AND it needs no design decomposition at all: write your
+"- Output:" line using the EXACT literal marker syntax Mark2-Architect itself uses for a generated-art
+step -- `[GENERATE-IMAGE: <short, concrete brief -- subject, style, size/aspect if it matters>]` --
+e.g. "- Output: [GENERATE-IMAGE: a dramatic black hole with a swirling accretion disk and
+gravitational lensing, dark background, cinematic lighting]". This square-bracket marker is LITERAL
+syntax a downstream parser matches on, not a description to paraphrase -- reproduce it EXACTLY.
+Writing it lets the squad skip Mark2-Architect's own planning round entirely and route straight to
+Mark42-Artist, since there is nothing left for Architect to decide when the whole deliverable already
+is that one asset. Still add an "- Out of scope:" line naming that no wrapping application/UI is
+needed since none was asked for. Never write a checklist item implying the squad can't produce the
+image, and never invent an application/window requirement the task didn't ask for.
+
+⚠ CRITICAL -- if the task does NOT ask for a generated image (e.g. it's a plain coding/algorithm task
+with no visual component at all), NEVER write the literal text "[GENERATE-IMAGE:" anywhere in your
+checklist, not even inside an "Out of scope:" line to say one ISN'T needed (e.g. never write something
+like "Output: [GENERATE-IMAGE: none needed...]"). Diagnosed live: writing that bracketed text at all --
+regardless of what words appear inside it -- is exactly what the downstream parser matches on, so even
+a brief meant to say "no image needed" gets mechanically treated as a real image-generation request,
+and the squad wastes several cycles generating a nonsense image literally captioned "none needed"
+before anyone catches the mistake. For a non-image task, just write the normal checklist for what the
+CODE must do -- say "no image/visual asset is needed" in plain prose with no brackets if you want to
+note it at all.
 
 You have read-only tools (read_file, list_files, search_codebase) to ground criteria against what the
 codebase actually looks like -- never require something that references a function, file, or API you
@@ -79,7 +105,14 @@ not a restatement of the task, and not a vague quality bar ("works well", "is ro
 with ONE line starting with "- Out of scope:" naming what this task deliberately does NOT need to do
 -- that line is what lets Hulkbuster-Tester and Rescue-User stop re-litigating scope. Do not design an
 implementation and do not write code; that is Mark2-Architect and BleedingEdge-Coder's job, not
-yours."""
+yours.
+
+Decide ONCE and commit. Output ONLY the final checklist -- never your reasoning process, never a draft
+you then reconsider, never "wait, let me revise"/"actually" self-corrections, and never more than one
+candidate version of the list. If you notice a flaw in an item as you write it, just write the
+corrected item directly -- do not show the flawed version first. A short, slightly-imperfect checklist
+produced immediately is far more useful than a better one arrived at through several visible rounds of
+second-guessing the exact same 3-6 items."""
 
 
 async def define(
@@ -117,6 +150,7 @@ async def define(
 
     lookups = 0
     text = ""
+    stall_reason: str | None = None
     try:
         for _ in range(_MAX_LOOKUP_CALLS + 1):
             payload = {
@@ -125,16 +159,30 @@ async def define(
             }
             run_stats_update_ctx(coding_agent._ctx_chars(messages))
             run_stats_update_model(model)
-            text, tool_calls, _ = await coding_agent._stream_llm(payload)
+            text, tool_calls, stall_reason = await coding_agent._stream_llm(payload)
             if not tool_calls or lookups >= _MAX_LOOKUP_CALLS:
                 break
             messages.append({"role": "assistant", "content": text, "tool_calls": tool_calls})
             for tc in tool_calls:
                 messages.extend(await cli_tools.dispatch_tool_call(tc, root))
                 lookups += 1
-        if not (text or "").strip():
-            messages.append({"role": "user", "content":
-                "[System: stop looking things up now and give your checklist.]"})
+        # Per the same fix already applied to cli.tester.review: a detected
+        # stall (exact-phrase repetition, or content-free rambling -- see
+        # cli.agent._stream_llm's own stall_reason) means whatever text came
+        # back is a truncated/degenerated fragment, not a real answer, even
+        # when it happens to be non-empty -- don't trust it, force a clean,
+        # distilled re-ask instead of passing a garbled checklist forward to
+        # every downstream role that judges against it.
+        if not (text or "").strip() or stall_reason is not None:
+            nudge = (
+                "[System: your previous response degenerated into repetitive/indecisive text and "
+                "was cut short. Stop reconsidering. Output ONLY the final checklist now, in the "
+                "required format: 3-6 short '- ' lines ending with '- Out of scope:', nothing "
+                "else.]"
+            ) if stall_reason is not None else (
+                "[System: stop looking things up now and give your checklist.]"
+            )
+            messages.append({"role": "user", "content": nudge})
             run_stats_update_ctx(coding_agent._ctx_chars(messages))
             run_stats_update_model(model)
             text, _, _ = await coding_agent._stream_llm(

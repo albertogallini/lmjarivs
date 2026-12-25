@@ -93,6 +93,38 @@ def _search_code(query: str, num_results: int) -> str:
     return "\n".join(lines)
 
 
+def _github_error_message(e: urllib.error.HTTPError) -> str:
+    """
+    Build an accurate error string for a failed GitHub API call.
+
+    Regression this fixes: the old handler blamed a "missing" GITHUB_TOKEN
+    on EVERY 401/403, regardless of whether one was actually configured --
+    so a valid token that simply hit the (fairly tight, 30/min) search rate
+    limit, or a token that's expired/revoked, both printed the same
+    misleading "set GITHUB_TOKEN" advice as the genuinely-no-token case.
+    GitHub's own response body already distinguishes these (a "message"
+    field: "Bad credentials", "API rate limit exceeded for ...", etc.) --
+    surface that instead of guessing, and only suggest configuring a token
+    when one is actually absent.
+    """
+    try:
+        gh_message = json.loads(e.read().decode("utf-8")).get("message", "")
+    except Exception:
+        gh_message = ""
+    detail = f": {gh_message}" if gh_message else ""
+
+    if not GITHUB_TOKEN and e.code in (401, 403):
+        return (f"[GitHub search error: {e.code} {e.reason}{detail} -- no GITHUB_TOKEN is "
+                 f"configured; set one in .env for higher rate limits.]")
+    if e.code == 401:
+        return (f"[GitHub search error: {e.code} {e.reason}{detail} -- GITHUB_TOKEN is set but "
+                 f"was rejected (expired or revoked?); check its value in .env.]")
+    if e.code == 403 and "rate limit" in gh_message.lower():
+        return (f"[GitHub search error: {e.code} {e.reason}{detail} -- GITHUB_TOKEN is "
+                 f"configured, this is a rate limit; try again shortly.]")
+    return f"[GitHub search error: {e.code} {e.reason}{detail}]"
+
+
 @mcp.tool()
 def search_github(query: str, search_type: str = "repositories", num_results: int = 5) -> str:
     """
@@ -114,12 +146,7 @@ def search_github(query: str, search_type: str = "repositories", num_results: in
             return _search_code(query, num_results)
         return _search_repositories(query, num_results)
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            return (
-                f"[GitHub search error: {e.code} {e.reason} — rate-limited or auth required. "
-                f"Set GITHUB_TOKEN in .env for higher limits.]"
-            )
-        return f"[GitHub search error: {e.code} {e.reason}]"
+        return _github_error_message(e)
     except Exception as e:
         sys.stderr.write(f"[MCP ERROR] {e}\n")
         sys.stderr.flush()

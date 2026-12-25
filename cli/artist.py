@@ -7,14 +7,14 @@ step as needing generated game art (see cli.architect.parse_asset_marker),
 or the user asks for art directly. Never part of every squad run.
 
 Talks to an externally-managed stable-diffusion.cpp `sd-server` process --
-NOT LM Studio, which has no support for diffusion image/video models at
-all (its entire product surface is chat-completions for autoregressive
-LLMs; a diffusion U-Net/DiT denoiser is an architecturally different kind
-of model). `sd-server` is llama.cpp's own sibling project -- same pure
+NOT LM Studio, which has no support for diffusion image models at all
+(its entire product surface is chat-completions for autoregressive LLMs;
+a diffusion U-Net/DiT denoiser is an architecturally different kind of
+model). `sd-server` is llama.cpp's own sibling project -- same pure
 C/C++ philosophy, GGUF-quantized models, and an HTTP server binary
-directly analogous to `llama-server` -- so Mark42-Artist (and
-EDITH-Animator, see cli.animator) reuse the EXACT SAME externally-managed-
-server lifecycle (cli.agent.ensure_external_server/stop_external_server/
+directly analogous to `llama-server` -- so Mark42-Artist reuses the EXACT
+SAME externally-managed-server lifecycle
+(cli.agent.ensure_external_server/stop_external_server/
 maybe_stop_external_server) every other external role already uses, just
 pointed at `sd-server`'s binary instead of `llama-server`'s, with the
 SAME one-model-at-a-time guarantee (see cli.squad._ensure_role).
@@ -64,9 +64,27 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _SIZE_HINT_RE = re.compile(r"\b(\d{2,4})\s*[x×]\s*(\d{2,4})\s*(?:px)?\b", re.IGNORECASE)
 
 
-def _slugify(text: str, max_len: int = 40) -> str:
+def _slugify(text: str, max_len: int = 60) -> str:
     """A short, filesystem-safe filename stem derived from a creative
-    brief -- e.g. "pixel-art knight sprite, 64x64" -> "pixel-art-knight-sprite-64x64"."""
+    brief -- e.g. "pixel-art knight sprite, 64x64" -> "pixel-art-knight-sprite-64x64".
+
+    `max_len` MUST match architect._SYSTEM's own documented convention
+    ("Mark42-Artist saves under 'assets/<slug-of-the-brief>.png' --
+    derive the slug the same way... truncated to ~60 chars") -- Mark2-
+    Architect predicts this exact filename for a LATER step that loads
+    the asset, without having run generate() itself. Regression this
+    directly fixes: diagnosed live -- this was 40, not 60, for a while;
+    besides silently mispredicting filenames, it caused a genuine
+    collision: two sprite briefs ("...spaceship sprite facing left,
+    ...") / ("...spaceship sprite facing right, ...") are IDENTICAL for
+    their first 40 characters (only "left"/"right" distinguishes them,
+    appearing just past that point) -- both slugified to the exact same
+    stem, so the SECOND generate() call silently overwrote the FIRST
+    sprite's file on disk before anyone ever saw a problem. See
+    generate()'s own collision guard below for the belt-and-suspenders
+    fix on top of this -- raising max_len reduces how often two
+    DIFFERENT briefs collide, it does not guarantee they never will.
+    """
     slug = _SLUG_RE.sub("-", text.lower()).strip("-")
     return slug[:max_len].strip("-") or "asset"
 
@@ -232,9 +250,8 @@ async def _run_sd_job(
     poll_interval: float, job_timeout: float, codename: str,
 ) -> dict | str:
     """
-    Submit one async job to an sd-server-compatible endpoint (shared by
-    Mark42-Artist's img_gen and EDITH-Animator's vid_gen -- see
-    cli.animator, which calls this directly) and poll it to completion.
+    Submit one async job to an sd-server-compatible endpoint (Mark42-
+    Artist's own img_gen) and poll it to completion.
 
     Returns the completed job's `result` dict on success (caller decodes
     whichever of `result.images[].b64_json` / `result.b64_json` applies
@@ -285,11 +302,59 @@ async def _run_sd_job(
 # other half), stacking to roughly an 8x (resolution) * 5x (steps) reduction.
 _DEFAULT_SAMPLE_STEPS = 4
 
+# Qwen-Image-2.1 (and its Turbo variant) can output REAL alpha transparency
+# natively -- confirmed in stable-diffusion.cpp's own docs
+# (docs/models/qwen_image_2.1.md's "Alpha channel" section): the model
+# decides whether to render transparency based on the PROMPT, not an
+# out-of-band flag, and the official-recommended phrasing is this exact
+# prefix. When a role is configured with "native_alpha": true (see
+# generate()'s own docstring), this replaces _CHROMA_KEY_SUFFIX entirely --
+# no background-removal post-processing is needed or run, since the model's
+# own output already has a real, clean alpha channel. This sidesteps the
+# whole class of bugs _key_out_chroma_key_background exists to work around
+# (color bleed into the key color eating part of the subject) for any model
+# that actually supports it -- FLUX does not, hence that function still
+# exists for roles that need it.
+_NATIVE_ALPHA_PREFIX = (
+    "This is an RGBA image with transparency. "
+)
+_NATIVE_ALPHA_SUFFIX = (
+    " The image has alpha channel and the background is transparent."
+)
+
+
+def _merge_sample_params(sample_steps: int, generation_params: dict | None) -> dict:
+    """
+    Build the `sample_params` object sent to sd-server: starts from the
+    simple `{"sample_steps": N}` every model understands, then deep-merges
+    `generation_params` (see generate()'s own docstring) on top -- letting
+    a role's --model-config entry supply anything the native async API
+    accepts under sample_params (examples/server/api.md's "Field Mapping
+    Summary": custom_sigmas, guidance.txt_cfg, scheduler, sample_method,
+    etc.) without cli.artist needing per-model knowledge of those fields.
+    A `generation_params` that itself sets "sample_steps" or
+    "custom_sigmas" overrides the default outright -- per the server's own
+    docs, an explicit custom_sigmas array determines step count on its
+    own (its length minus one), so forcing the unrelated default
+    "sample_steps" alongside it would just be confusing, not functional.
+    """
+    merged: dict = {"sample_steps": sample_steps}
+    if generation_params:
+        if "custom_sigmas" in generation_params and "sample_steps" not in generation_params:
+            merged.pop("sample_steps", None)
+        for key, value in generation_params.items():
+            if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key] = {**merged[key], **value}
+            else:
+                merged[key] = value
+    return merged
+
 
 async def generate(
     brief: str, root: Path, *, base_url: str,
     width: int | None = None, height: int | None = None,
     sample_steps: int = _DEFAULT_SAMPLE_STEPS,
+    generation_params: dict | None = None, native_alpha: bool = False,
     poll_interval: float = _DEFAULT_POLL_INTERVAL, job_timeout: float = _DEFAULT_JOB_TIMEOUT,
 ) -> str:
     """
@@ -300,8 +365,7 @@ async def generate(
     `<root>/assets/<slug-of-brief>.png` and returns its path RELATIVE to
     root (so it folds straight into a later coder step's task text, e.g.
     "load assets/pixel-art-knight-sprite.png"). Never raises -- see
-    _run_sd_job's own docstring for the failure-reporting contract this
-    shares with EDITH-Animator.
+    _run_sd_job's own docstring for its failure-reporting contract.
 
     `width`/`height` default to None -- resolution is then picked from
     `brief`'s own size hint via _generation_size_from_brief (see its
@@ -309,20 +373,38 @@ async def generate(
     for. Pass both explicitly to override. `sample_steps` defaults to
     _DEFAULT_SAMPLE_STEPS (see its own docstring for why 4, not sd-server's
     generic default) -- pass a higher value for a non-distilled model that
-    actually needs more steps for good quality.
+    actually needs more steps for good quality; ignored when
+    `generation_params` supplies its own `custom_sigmas`.
+
+    `generation_params` (see cli.squad._role_generation_params, sourced
+    from --model-config's per-role "generation_params" object) is merged
+    into the request's `sample_params` -- e.g. a Turbo model's fixed sigma
+    schedule and CFG value: {"custom_sigmas": [1.0, 0.978453, ..., 0.0],
+    "guidance": {"txt_cfg": 1.0}}. Model-specific sampling knowledge lives
+    entirely in --model-config, never hardcoded here.
+
+    `native_alpha` (see cli.squad._role_native_alpha) switches from the
+    chroma-key workaround (_CHROMA_KEY_SUFFIX + post-generation background
+    removal) to the model's own real alpha-channel output, for a model
+    that genuinely supports it (see _NATIVE_ALPHA_PREFIX's own comment) --
+    no chroma-key artifacts, no color-bleed-into-background failure mode,
+    because there's no background color to remove in the first place.
     """
     if width is None or height is None:
         hint_w, hint_h = _generation_size_from_brief(brief)
         width = width if width is not None else hint_w
         height = height if height is not None else hint_h
     console.print(f"  [dim]{CODENAME} generating: {brief[:80]}{'…' if len(brief) > 80 else ''} "
-                  f"({width}x{height}, {sample_steps} steps)[/]")
-    # _CHROMA_KEY_SUFFIX is appended only to the PROMPT sent to sd-server --
-    # the original `brief` (without it) is still what's slugified into the
-    # filename below, so filenames stay short and readable.
+                  f"({width}x{height})[/]")
+    # The chroma-key suffix / native-alpha wrapping is applied only to the
+    # PROMPT sent to sd-server -- the original `brief` (without it) is
+    # still what's slugified into the filename below, so filenames stay
+    # short and readable.
+    prompt = (f"{_NATIVE_ALPHA_PREFIX}{brief}{_NATIVE_ALPHA_SUFFIX}" if native_alpha
+              else brief + _CHROMA_KEY_SUFFIX)
     payload = {
-        "prompt": brief + _CHROMA_KEY_SUFFIX, "width": width, "height": height,
-        "output_format": "png", "sample_params": {"sample_steps": sample_steps},
+        "prompt": prompt, "width": width, "height": height, "output_format": "png",
+        "sample_params": _merge_sample_params(sample_steps, generation_params),
     }
     result = await _run_sd_job(base_url, "/img_gen", payload,
                                poll_interval=poll_interval, job_timeout=job_timeout, codename=CODENAME)
@@ -340,7 +422,7 @@ async def generate(
     assets_dir.mkdir(parents=True, exist_ok=True)
     out_path = assets_dir / f"{_slugify(brief)}.{result.get('output_format', 'png')}"
     raw = base64.b64decode(images[0]["b64_json"])
-    if out_path.suffix.lower() == ".png":
+    if out_path.suffix.lower() == ".png" and not native_alpha:
         # Key out the chroma-key background into real alpha -- see
         # _key_out_chroma_key_background's own docstring for why this is
         # needed at all (FLUX has no alpha concept; "transparent
@@ -348,7 +430,10 @@ async def generate(
         # a forced solid color + color-dominance key, not segmentation,
         # is the approach that actually works. Best-effort: an unexpected/
         # corrupt image falls back to the raw bytes rather than losing the
-        # whole asset over a cosmetic step.
+        # whole asset over a cosmetic step. Skipped entirely under
+        # native_alpha -- the model's own output already has real alpha,
+        # running this would at best be a no-op and at worst corrupt a
+        # legitimately-transparent pixel that happens to look key-colored.
         try:
             raw = _key_out_chroma_key_background(raw)
         except Exception:

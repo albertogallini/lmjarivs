@@ -18,6 +18,125 @@ from pathlib import Path
 from cli import tester
 
 
+class TestReviewSystemPromptOneIssueAtATime:
+    """
+    Prompt-text-only change, not otherwise testable as logic -- confirms
+    the one-issue-at-a-time instruction (per the user's explicit request:
+    a bundled multi-issue CHALLENGE causes a weaker local coder model to
+    get confused or hallucinate a fix) is actually present, so an
+    accidental revert of this specific wording would be caught.
+    """
+
+    def test_review_system_instructs_a_single_issue_per_challenge(self):
+        assert "ONLY the single most important" in tester._REVIEW_SYSTEM
+        assert "not bundle several issues" in tester._REVIEW_SYSTEM
+
+
+class TestFoundationalViolationDetection:
+    """
+    Per the user's explicit request: a CHALLENGE meaning "the coder ignored
+    a FOUNDATIONAL instruction from the plan" (a different approach/
+    structure entirely) must be distinguishable from an ordinary CHALLENGE,
+    so cli.squad can delete the offending files and force a fresh start
+    instead of handing back an isolated single-issue patch retry.
+    """
+
+    def test_review_system_instructs_the_marker(self):
+        assert "FOUNDATIONAL VIOLATION" in tester._REVIEW_SYSTEM
+
+    def test_marker_detected_case_insensitively(self):
+        assert tester._is_foundational_violation(
+            "CHALLENGE: foundational violation -- built the wrong thing")
+        assert tester._is_foundational_violation(
+            "CHALLENGE: FOUNDATIONAL VIOLATION -- built the wrong thing")
+
+    def test_ordinary_challenge_text_is_not_flagged(self):
+        assert not tester._is_foundational_violation(
+            "CHALLENGE: the score never increments past 1")
+
+    def test_review_sets_foundational_violation_when_llm_flags_it(self, tmp_path, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return ("CHALLENGE: FOUNDATIONAL VIOLATION -- built an unrelated particle "
+                     "simulation instead of the specified disk."), None, None
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        result = asyncio.run(tester.review("build a disk", "done", tmp_path, {}, model="m"))
+        assert result.verdict == "CHALLENGE"
+        assert result.foundational_violation is True
+
+    def test_review_leaves_foundational_violation_false_for_ordinary_challenge(self, tmp_path, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "CHALLENGE: the score never increments.", None, None
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        result = asyncio.run(tester.review("build a game", "done", tmp_path, {}, model="m"))
+        assert result.verdict == "CHALLENGE"
+        assert result.foundational_violation is False
+
+    def test_review_leaves_foundational_violation_false_on_pass(self, tmp_path, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "PASS: everything matches, FOUNDATIONAL VIOLATION is not a real risk here.", None, None
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        result = asyncio.run(tester.review("build a game", "done", tmp_path, {}, model="m"))
+        assert result.verdict == "PASS"
+        assert result.foundational_violation is False
+
+
+class TestSkillsWiring:
+    def test_read_skill_tool_is_available(self):
+        names = {t["function"]["name"] for t in tester._EVIDENCE_TOOLS}
+        assert "read_skill" in names
+
+    def test_discovery_block_for_squad_tester_is_injected_into_system_message(self, monkeypatch, tmp_path):
+        from cli import skills
+
+        skills_dir = tmp_path / "skills"
+        skills_dir.mkdir()
+        (skills_dir / "a.md").write_text(
+            "---\nname: a-skill\ndescription: Does A\ntriggers: alpha\n"
+            "applies_to: squad:tester\n---\n\nBody.\n"
+        )
+        monkeypatch.setattr(skills, "SKILLS_ROOT", skills_dir)
+
+        captured = {}
+
+        async def fake_stream_llm(payload, printer=None):
+            captured["system"] = payload["messages"][0]["content"]
+            return "PASS: fine.", None, None
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        before = tester.snapshot(tmp_path)
+        asyncio.run(tester.review("task", "done", tmp_path, before, model="m"))
+        assert "a-skill" in captured["system"]
+
+    def test_read_skill_call_does_not_count_against_the_evidence_budget(self, monkeypatch, tmp_path):
+        calls = []
+
+        async def fake_stream_llm(payload, printer=None):
+            calls.append(payload)
+            if len(calls) <= tester._MAX_EVIDENCE_CALLS + 1:
+                return None, [{
+                    "id": f"c{len(calls)}", "type": "function",
+                    "function": {"name": "read_skill", "arguments": json.dumps({"name": "x"})},
+                }], None
+            return "PASS: fine.", None, None
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(tester.cli_tools, "dispatch", lambda name, args, root: "[skill text]")
+
+        before = tester.snapshot(tmp_path)
+        result = asyncio.run(tester.review("task", "done", tmp_path, before, model="m"))
+        assert result.verdict == "PASS"
+        # every round called read_skill (never counted toward evidence_calls),
+        # so it took MAX_EVIDENCE_CALLS + 2 rounds to finally get the plain PASS
+        assert len(calls) == tester._MAX_EVIDENCE_CALLS + 2
+
+
 # ── snapshot / diff ────────────────────────────────────────────────────────────
 
 class TestSnapshot:
@@ -37,8 +156,8 @@ class TestSnapshot:
 
     def test_hashes_generated_asset_files_too(self, tmp_path):
         """
-        Regression: diagnosed during the Mark42-Artist/EDITH-Animator
-        integration -- snapshot() originally hashed ONLY .py files, so a
+        Regression: diagnosed during the Mark42-Artist integration --
+        snapshot() originally hashed ONLY .py files, so a
         successful asset-generation step's newly-created assets/
         knight.png was invisible to it, which then fed review()'s own
         "no files changed on disk for this step" deterministic pre-check
@@ -63,10 +182,61 @@ class TestSnapshot:
         assert tester._diff_snapshots(before, after) == ["assets/knight.png"]
 
     def test_irrelevant_binary_extensions_are_still_ignored(self, tmp_path):
-        (tmp_path / "notes.txt").write_text("not an asset")
-        (tmp_path / "data.bin").write_bytes(b"not an asset either")
+        (tmp_path / "data.bin").write_bytes(b"not tracked")
+        (tmp_path / "app.exe").write_bytes(b"not tracked either")
         snap = tester.snapshot(tmp_path)
         assert snap == {}
+
+    def test_hashes_misc_text_project_files_too(self, tmp_path):
+        """
+        Regression: diagnosed live during a Breakout-game squad challenge
+        (fresh, non-git project dir) -- step 1 was "create requirements.txt",
+        BleedingEdge-Coder's write_file genuinely succeeded, but snapshot()
+        didn't track .txt at all, so review()'s "no files changed on disk
+        for this step" deterministic pre-check CHALLENGEd a completed step
+        for 2 wasted coder cycles until an unrelated .py file happened to
+        be created in the same cycle too.
+        """
+        (tmp_path / "requirements.txt").write_text("pygame==2.5.2\n")
+        (tmp_path / "package.json").write_text("{}")
+        (tmp_path / "README.md").write_text("# hi")
+        (tmp_path / "config.yaml").write_text("a: 1")
+        snap = tester.snapshot(tmp_path)
+        assert set(snap.keys()) == {"requirements.txt", "package.json", "README.md", "config.yaml"}
+
+    def test_misc_text_file_change_is_detected_by_diff_snapshots(self, tmp_path):
+        reqs = tmp_path / "requirements.txt"
+        reqs.write_text("pygame==2.5.2\n")
+        before = tester.snapshot(tmp_path)
+        reqs.write_text("pygame==2.6.0\n")
+        after = tester.snapshot(tmp_path)
+        assert tester._diff_snapshots(before, after) == ["requirements.txt"]
+
+    def test_hashes_web_source_files_too(self, tmp_path):
+        """
+        Regression: diagnosed live running a browser-based (HTML5 Canvas)
+        game challenge end to end -- snapshot() originally hashed ONLY
+        .py files and binary asset extensions, so index.html (the actual
+        deliverable, edited every cycle) was INVISIBLE to it. A real
+        missing feature (no win-state) and a dead button both passed
+        review with "files actually changed on disk: none" in the
+        evidence shown to the judge, on a cycle that genuinely rewrote
+        the page.
+        """
+        (tmp_path / "index.html").write_text("<html></html>")
+        (tmp_path / "app.js").write_text("console.log(1);")
+        (tmp_path / "style.css").write_text("body { color: red; }")
+        (tmp_path / "icon.svg").write_text("<svg></svg>")
+        snap = tester.snapshot(tmp_path)
+        assert set(snap.keys()) == {"index.html", "app.js", "style.css", "icon.svg"}
+
+    def test_web_source_file_change_is_detected_by_diff_snapshots(self, tmp_path):
+        html = tmp_path / "index.html"
+        html.write_text("<html>v1</html>")
+        before = tester.snapshot(tmp_path)
+        html.write_text("<html>v2</html>")
+        after = tester.snapshot(tmp_path)
+        assert tester._diff_snapshots(before, after) == ["index.html"]
 
 
 class TestDiffSnapshots:
@@ -219,6 +389,92 @@ class TestRunScriptCheckFallback:
         assert result.verdict == "CHALLENGE"
 
 
+class TestHtmlFallback:
+    """
+    _single_changed_html/_check_html_page/_capture_html_screenshots --
+    browser-project equivalent of TestRunScriptCheckFallback, for a
+    deliverable with no .py entrypoint at all (HTML5 Canvas/SVG game).
+    Diagnosed live: without these, a browser-based challenge got NEITHER
+    a runtime check NOR any play evidence -- see _WEB_SOURCE_EXTS's own
+    comment for the concrete bugs (missing win-state, a dead button) that
+    slipped through review as a result. Uses a real headless Chromium
+    (Playwright) -- same realism level as TestRunScriptCheckFallback's
+    own real python subprocess runs, not a mocked browser.
+    """
+
+    def test_single_changed_html_detected(self):
+        assert tester._single_changed_html(["index.html"]) == "index.html"
+
+    def test_multiple_changed_files_not_targeted(self):
+        assert tester._single_changed_html(["a.html", "b.html"]) is None
+
+    def test_nested_file_not_targeted(self):
+        assert tester._single_changed_html(["pkg/index.html"]) is None
+
+    def test_deleted_file_not_targeted(self):
+        assert tester._single_changed_html(["index.html (deleted)"]) is None
+
+    def test_no_changes_returns_none(self):
+        assert tester._single_changed_html([]) is None
+        assert tester._single_changed_html(None) is None
+
+    def test_non_html_file_not_targeted(self):
+        assert tester._single_changed_html(["app.js"]) is None
+
+    def test_check_html_page_reports_clean_load(self, tmp_path):
+        (tmp_path / "index.html").write_text("<html><body>Hello</body></html>")
+        output = tester._check_html_page(tmp_path, "index.html")
+        assert "no console/JS errors on load" in output
+        assert "[exit 0]" in output
+
+    def test_check_html_page_catches_uncaught_js_exception(self, tmp_path):
+        """Regression this directly targets: diagnosed live -- a button's
+        onclick handler that referenced an undefined function failed
+        silently in the browser with NO evidence gathered at all before
+        this existed (jarvis only ever loaded this page, not via a real
+        browser, so a JS runtime error had nowhere to surface)."""
+        (tmp_path / "index.html").write_text(
+            "<html><body><script>thisFunctionDoesNotExist();</script></body></html>")
+        output = tester._check_html_page(tmp_path, "index.html")
+        assert "uncaught exception" in output
+        assert "[exit 1]" in output
+
+    def test_check_html_page_catches_console_error(self, tmp_path):
+        (tmp_path / "index.html").write_text(
+            "<html><body><script>console.error('something broke');</script></body></html>")
+        output = tester._check_html_page(tmp_path, "index.html")
+        assert "console.error: something broke" in output
+        assert "[exit 1]" in output
+
+    def test_check_html_page_missing_file_is_inconclusive_not_a_crash(self, tmp_path):
+        output = tester._check_html_page(tmp_path, "index.html")
+        assert "[could not load the page" in output
+        assert "[exit" not in output
+
+    def test_capture_html_screenshots_returns_real_frames(self, tmp_path):
+        (tmp_path / "index.html").write_text("<html><body>Hello</body></html>")
+        frames = tester._capture_html_screenshots(tmp_path, "index.html", num_frames=2, interval=0.05)
+        assert len(frames) == 2
+        for f in frames:
+            assert f.is_file() and f.stat().st_size > 0
+
+    def test_review_falls_back_to_loading_the_page_when_no_py_script(self, tmp_path, monkeypatch):
+        (tmp_path / "index.html").write_text(
+            "<html><body><script>thisFunctionDoesNotExist();</script></body></html>")
+        before = {}  # empty snapshot — index.html looks newly added
+
+        async def fake_stream_llm(payload, printer=None):
+            raise AssertionError("runtime-failure gate should short-circuit before any LLM call")
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        result = asyncio.run(tester.review(
+            "build a web game", "Done — index.html was created.", tmp_path, before, model="m"))
+        assert result.verdict == "CHALLENGE"
+        assert result.is_runtime_error is True
+        assert "uncaught exception" in result.test_output
+
+
 # ── tester.review ──────────────────────────────────────────────────────────────
 
 class TestRuntimeFailureGate:
@@ -338,15 +594,36 @@ class TestTesterReview:
         result = asyncio.run(tester.review("fix a.py", "I fixed a.py successfully.", tmp_path, before, model="m"))
         assert result.verdict == "CHALLENGE"
 
-    def test_degrades_gracefully_if_llm_call_fails(self, tmp_path, monkeypatch):
-        """Hulkbuster-Tester itself failing must not be held against the answer —
-        defaults to PASS with an explanatory note, never raises."""
+    def test_degrades_to_challenge_on_final_step_if_llm_call_fails(self, tmp_path, monkeypatch):
+        """Regression this directly fixes: diagnosed live on a Pong run --
+        this used to ALWAYS fail open to PASS, even on the final step. A
+        transient infra error (the external play-testing server returning
+        a "Compute error" 500) during the FINAL review silently rubber-
+        stamped the whole task as done, with zero actual verification
+        ever having run -- a real bug (both spaceship paddles on the same
+        side) slipped through exactly this gap. A failed-to-even-run
+        review is not confirmation the task is done; CHALLENGE instead so
+        it re-enters the squad's existing redesign/max_cycles bounds."""
         async def fake_stream_llm(payload, printer=None):
             raise RuntimeError("LM Studio unreachable")
 
         monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
 
-        result = asyncio.run(tester.review("fix a.py", "done", tmp_path, {}, model="m"))
+        result = asyncio.run(tester.review("fix a.py", "done", tmp_path, {}, model="m", is_final_step=True))
+        assert result.verdict == "CHALLENGE"
+        assert "could not actually run this review" in result.detail
+
+    def test_degrades_to_pass_on_non_final_step_if_llm_call_fails(self, tmp_path, monkeypatch):
+        """Blocking a cheap intermediate asset-generation step on a flaky
+        review call isn't worth it -- the old lenient PASS is still right
+        when it's not the squad's actual completion gate."""
+        async def fake_stream_llm(payload, printer=None):
+            raise RuntimeError("LM Studio unreachable")
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        result = asyncio.run(tester.review(
+            "fix a.py", "done", tmp_path, {}, model="m", is_final_step=False))
         assert result.verdict == "PASS"
         assert "itself failed" in result.detail
 
@@ -379,6 +656,44 @@ class TestTesterReview:
 
         result = asyncio.run(tester.review("fix a.py", "done", tmp_path, {}, model="m"))
         assert result.verdict == "PASS"
+
+    def test_stalled_verdict_is_not_trusted_even_though_it_parses(self, tmp_path, monkeypatch):
+        """Regression this directly fixes: diagnosed live -- Hulkbuster-
+        Tester's CHALLENGE verdict degenerated into "The text is 250
+        pixels from the top... 260 pixels... 400 pixels..." forever, and
+        because the response still technically STARTED with "CHALLENGE:
+        ", the old code happily accepted that garbled, cut-off ramble as
+        the final answer purely because it parsed. Per the user's
+        explicit request: on a detected stall, force ONE clean follow-up
+        asking for a brief, unambiguous bullet-point summary first, then
+        the verdict -- and pass THAT forward, not the truncated fragment
+        of the runaway text."""
+        calls = []
+
+        async def fake_stream_llm(payload, printer=None):
+            calls.append(payload)
+            if len(calls) == 1:
+                # A verdict that only "parses" because the repetition
+                # detector cut it short mid-ramble.
+                return ("CHALLENGE: The text is 250 pixels from the top, but the halo is 20 "
+                         "pixels from the top. The text is 260 pixels from the top, but the "
+                         "halo is 10 pixels from the", None, "repetition")
+            return (
+                "- The halo is not centered behind the title text.\n"
+                "- Everything else matches the brief.\n"
+                "CHALLENGE: the halo is off-center relative to the title text.",
+                None, None,
+            )
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        result = asyncio.run(tester.review("fix a.py", "done", tmp_path, {}, model="m"))
+        assert result.verdict == "CHALLENGE"
+        assert "halo is off-center" in result.detail
+        assert "250 pixels" not in result.detail  # the garbled first attempt must not leak through
+        assert len(calls) == 2
+        nudge = calls[1]["messages"][-1]["content"]
+        assert "bullet points" in nudge
 
     def test_good_verdict_not_discarded_when_a_gratuitous_tool_call_follows_it(self, tmp_path, monkeypatch):
         """Regression this directly fixes: diagnosed live (a Pong-sprite
@@ -688,6 +1003,256 @@ class TestReviewComparesAgainstReferenceImages:
         assert len(image_bearing) == 1  # just the screenshot, no crash/regression from the new param
 
 
+class TestReviewInteractivePlay:
+    """
+    review()'s interactive_play/user_play_model/user_play_base_url params
+    -- Rescue-User's own configured model actually PLAYING the final-step
+    pygame program (see cli.user_gate.play_and_report) and reporting what
+    it found as evidence, instead of only passively watching it run. The
+    import is local/lazy inside review() (cli.user_gate already imports
+    cli.tester at module top, so the reverse import must not happen at
+    module load time) -- monkeypatch the real cli.user_gate module
+    object's play_and_report attribute directly; review()'s lazy import
+    picks up the patch.
+    """
+
+    def _mock_screenshot_path(self, monkeypatch, tmp_path):
+        shot = tmp_path / "shot.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        monkeypatch.setattr(tester, "_discover_test_command", lambda root, changed_files=None: None)
+        monkeypatch.setattr(tester, "_single_changed_script", lambda changed_files: "a")
+        monkeypatch.setattr(tester, "_run_script_command", lambda root, modname: "true")
+        monkeypatch.setattr(tester, "_run_script_check", lambda root, cmd, timeout=8: "[exit 0]")
+        monkeypatch.setattr(tester, "_capture_pygame_screenshots", lambda root, modname, **kw: [shot])
+
+    def _fake_stream_llm_capturing(self, seen):
+        async def fake_stream_llm(payload, printer=None):
+            seen["messages"] = payload["messages"]
+            return "PASS: fine.", None, None
+        return fake_stream_llm
+
+    def test_interactive_play_true_calls_play_and_report_and_folds_in_the_result(self, tmp_path, monkeypatch):
+        from cli import user_gate
+        (tmp_path / "a.py").write_text("x = 1\n")
+        before = tester.snapshot(tmp_path)
+        (tmp_path / "a.py").write_text("x = 2\n")
+        self._mock_screenshot_path(monkeypatch, tmp_path)
+        play_calls = []
+
+        async def fake_play_and_report(root, modname, *, model, base_url, **kw):
+            play_calls.append((modname, model, base_url, kw.get("task_desc"), kw.get("done_spec")))
+            return "Step 1: pressed up arrow -- paddle moved up.", None
+
+        monkeypatch.setattr(user_gate, "play_and_report", fake_play_and_report)
+        seen = {}
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", self._fake_stream_llm_capturing(seen))
+
+        verdict = asyncio.run(tester.review(
+            "build a game", "done", tmp_path, before, model="m", done_spec="Ball must bounce off walls.",
+            interactive_play=True, user_play_model="ui-tars", user_play_base_url="http://127.0.0.1:8092",
+        ))
+
+        # Regression this covers: task_desc/done_spec were NEVER actually
+        # passed to play_and_report before this fix -- the harness's own
+        # prompt silently rendered an empty task description every time.
+        assert play_calls == [("a", "ui-tars", "http://127.0.0.1:8092", "build a game",
+                                "Ball must bounce off walls.")]
+        assert verdict.play_report == "Step 1: pressed up arrow -- paddle moved up."
+        assert verdict.play_required is True
+        assert verdict.play_verification_failed is False
+        evidence_text = seen["messages"][1]["content"]
+        assert "Rescue-User actually played the game" in evidence_text
+        assert "pressed up arrow" in evidence_text
+
+    def _mock_html_screenshot_path(self, monkeypatch, tmp_path):
+        shot = tmp_path / "shot.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        monkeypatch.setattr(tester, "_discover_test_command", lambda root, changed_files=None: None)
+        monkeypatch.setattr(tester, "_single_changed_script", lambda changed_files: None)
+        monkeypatch.setattr(tester, "_single_changed_html", lambda changed_files: "index.html")
+        monkeypatch.setattr(tester, "_check_html_page", lambda root, html, timeout=8: "[exit 0]")
+        monkeypatch.setattr(tester, "_capture_html_screenshots", lambda root, html, **kw: [shot])
+
+    def test_interactive_play_with_html_entry_calls_the_browser_play_path(self, tmp_path, monkeypatch):
+        """
+        Same regression as the pygame test right above, for a browser-
+        based deliverable (no .py entrypoint): review() must dispatch to
+        user_gate.play_and_report_browser, not the pygame-only
+        play_and_report, once _single_changed_html applies.
+        """
+        from cli import user_gate
+        (tmp_path / "index.html").write_text("<html>v1</html>")
+        before = tester.snapshot(tmp_path)
+        (tmp_path / "index.html").write_text("<html>v2</html>")
+        self._mock_html_screenshot_path(monkeypatch, tmp_path)
+        pygame_play_calls = []
+        browser_play_calls = []
+
+        async def fake_play_and_report(root, modname, *, model, base_url, **kw):
+            pygame_play_calls.append(modname)
+            return "should not be called", None
+
+        async def fake_play_and_report_browser(root, html_rel_path, *, model, base_url, **kw):
+            browser_play_calls.append((html_rel_path, model, base_url, kw.get("task_desc"), kw.get("done_spec")))
+            return "Step 1: click at (60, 30) -- New Game button clicked.", None
+
+        monkeypatch.setattr(user_gate, "play_and_report", fake_play_and_report)
+        monkeypatch.setattr(user_gate, "play_and_report_browser", fake_play_and_report_browser)
+        seen = {}
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", self._fake_stream_llm_capturing(seen))
+
+        verdict = asyncio.run(tester.review(
+            "build a web game", "done", tmp_path, before, model="m",
+            done_spec="There must be a win-state.",
+            interactive_play=True, user_play_model="qwen-vl", user_play_base_url="http://127.0.0.1:8093",
+        ))
+
+        assert pygame_play_calls == []
+        assert browser_play_calls == [("index.html", "qwen-vl", "http://127.0.0.1:8093",
+                                        "build a web game", "There must be a win-state.")]
+        assert verdict.play_report == "Step 1: click at (60, 30) -- New Game button clicked."
+        assert verdict.play_required is True
+        assert verdict.play_verification_failed is False
+
+    def test_interactive_play_false_never_calls_play_and_report(self, tmp_path, monkeypatch):
+        from cli import user_gate
+        (tmp_path / "a.py").write_text("x = 1\n")
+        before = tester.snapshot(tmp_path)
+        (tmp_path / "a.py").write_text("x = 2\n")
+        self._mock_screenshot_path(monkeypatch, tmp_path)
+        play_calls = []
+
+        async def fake_play_and_report(root, modname, *, model, base_url, **kw):
+            play_calls.append(True)
+            return "should never see this", None
+
+        monkeypatch.setattr(user_gate, "play_and_report", fake_play_and_report)
+        seen = {}
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", self._fake_stream_llm_capturing(seen))
+
+        verdict = asyncio.run(tester.review("build a game", "done", tmp_path, before, model="m"))
+
+        assert play_calls == []
+        assert verdict.play_report is None
+        assert verdict.play_required is False
+        assert verdict.play_verification_failed is False
+
+    def test_play_and_report_failure_degrades_without_crashing_review(self, tmp_path, monkeypatch):
+        """Belt-and-suspenders: play_and_report already has its own
+        best-effort contract (returns None on failure), but review() must
+        also survive an unexpected exception from it, not just a None
+        return -- it must NOT crash, but per the user's explicit "make
+        this mandatory" request, a required-but-failed play attempt is a
+        deterministic CHALLENGE (within MAX_PLAY_VERIFICATION_RETRIES),
+        never a silent PASS -- an inconclusive "we never actually played
+        it" is not evidence the Definition of Done was honored."""
+        from cli import user_gate
+        (tmp_path / "a.py").write_text("x = 1\n")
+        before = tester.snapshot(tmp_path)
+        (tmp_path / "a.py").write_text("x = 2\n")
+        self._mock_screenshot_path(monkeypatch, tmp_path)
+
+        async def fake_play_and_report(root, modname, *, model, base_url, **kw):
+            raise RuntimeError("the play subprocess blew up")
+
+        monkeypatch.setattr(user_gate, "play_and_report", fake_play_and_report)
+        seen = {}
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", self._fake_stream_llm_capturing(seen))
+
+        verdict = asyncio.run(tester.review(
+            "build a game", "done", tmp_path, before, model="m",
+            interactive_play=True, user_play_model="ui-tars", user_play_base_url="http://127.0.0.1:8092",
+        ))
+
+        assert verdict.play_report is None
+        assert verdict.verdict == "CHALLENGE"
+        assert verdict.play_required is True
+        assert verdict.play_verification_failed is True
+        # The LLM must never even be consulted for this deterministic gate --
+        # same "cheap, before any LLM call" philosophy as the other gates.
+        assert "messages" not in seen
+
+    def test_non_final_step_skips_interactive_play(self, tmp_path, monkeypatch):
+        """Mirrors _capture_pygame_screenshots' own final-step-only scope
+        -- an early step legitimately isn't the finished game yet."""
+        from cli import user_gate
+        (tmp_path / "a.py").write_text("x = 1\n")
+        before = tester.snapshot(tmp_path)
+        (tmp_path / "a.py").write_text("x = 2\n")
+        self._mock_screenshot_path(monkeypatch, tmp_path)
+        play_calls = []
+
+        async def fake_play_and_report(root, modname, *, model, base_url, **kw):
+            play_calls.append(True)
+            return "should never see this", None
+
+        monkeypatch.setattr(user_gate, "play_and_report", fake_play_and_report)
+        seen = {}
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", self._fake_stream_llm_capturing(seen))
+
+        asyncio.run(tester.review(
+            "build a game", "done", tmp_path, before, model="m",
+            interactive_play=True, user_play_model="ui-tars", user_play_base_url="http://127.0.0.1:8092",
+            step_desc="an early step", is_final_step=False,
+        ))
+
+        assert play_calls == []
+
+    def _failing_play(self, monkeypatch):
+        from cli import user_gate
+        async def fake_play_and_report(root, modname, *, model, base_url, **kw):
+            return None, None  # play_and_report's own best-effort "failed" contract
+        monkeypatch.setattr(user_gate, "play_and_report", fake_play_and_report)
+
+    def test_streak_below_cap_hard_challenges_without_consulting_the_llm(self, tmp_path, monkeypatch):
+        (tmp_path / "a.py").write_text("x = 1\n")
+        before = tester.snapshot(tmp_path)
+        (tmp_path / "a.py").write_text("x = 2\n")
+        self._mock_screenshot_path(monkeypatch, tmp_path)
+        self._failing_play(monkeypatch)
+        seen = {}
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", self._fake_stream_llm_capturing(seen))
+
+        for streak in range(tester.MAX_PLAY_VERIFICATION_RETRIES):
+            verdict = asyncio.run(tester.review(
+                "build a game", "done", tmp_path, before, model="m",
+                interactive_play=True, user_play_model="ui-tars", user_play_base_url="http://127.0.0.1:8092",
+                play_verification_failures=streak,
+            ))
+            assert verdict.verdict == "CHALLENGE"
+            assert verdict.play_verification_failed is True
+            assert "messages" not in seen
+
+    def test_streak_at_cap_falls_through_to_llm_judgment(self, tmp_path, monkeypatch):
+        """Regression this directly fixes: diagnosed-by-design -- a flat
+        'play failed -> always CHALLENGE' would loop the squad's whole
+        escalation cascade forever against a dead/misconfigured play
+        server, which no amount of redesigning or re-gathering can fix.
+        Once the streak is exhausted, a genuinely-fine result must still
+        be able to PASS on the remaining evidence."""
+        (tmp_path / "a.py").write_text("x = 1\n")
+        before = tester.snapshot(tmp_path)
+        (tmp_path / "a.py").write_text("x = 2\n")
+        self._mock_screenshot_path(monkeypatch, tmp_path)
+        self._failing_play(monkeypatch)
+        seen = {}
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", self._fake_stream_llm_capturing(seen))
+
+        verdict = asyncio.run(tester.review(
+            "build a game", "done", tmp_path, before, model="m",
+            interactive_play=True, user_play_model="ui-tars", user_play_base_url="http://127.0.0.1:8092",
+            play_verification_failures=tester.MAX_PLAY_VERIFICATION_RETRIES,
+        ))
+
+        # The LLM WAS consulted this time (streak exhausted, gate stood down).
+        assert "messages" in seen
+        assert verdict.verdict == "PASS"  # the fake LLM above always says PASS
+        assert verdict.play_required is True
+        assert verdict.play_verification_failed is True
+        evidence_text = seen["messages"][1]["content"]
+        assert "repeatedly failed to run" in evidence_text
+
+
 class TestReviewLooksAtGeneratedAsset:
     """
     generated_asset_path -- regression this directly fixes: diagnosed live
@@ -737,6 +1302,42 @@ class TestReviewLooksAtGeneratedAsset:
         assert "generated for THIS step" in texts
         assert "blurry" in texts or "incoherent" in texts
 
+    def test_generated_asset_evidence_tells_reviewer_not_to_reject_on_raw_pixel_size(self, tmp_path, monkeypatch):
+        """Regression this directly fixes: diagnosed live -- Mark42-Artist
+        deliberately generates at a larger working resolution than any
+        "NxN" mentioned in the brief (see cli.artist._generation_size_
+        from_brief), but Hulkbuster-Tester didn't know that, and
+        CHALLENGEd a correctly-generated "32x32 pixel ball sprite" step
+        purely because the raw file wasn't literally 32x32 -- an
+        unwinnable, self-inflicted loop (resizing is a later CODE step's
+        job, never the generation step's)."""
+        before = tester.snapshot(tmp_path)
+        asset = tmp_path / "assets" / "ball-sprite.png"
+        asset.parent.mkdir()
+        asset.write_bytes(self._FAKE_PNG)
+        self._no_script_evidence(monkeypatch)
+        seen = {}
+
+        async def fake_stream_llm(payload, printer=None):
+            seen["messages"] = payload["messages"]
+            return "PASS: looks right.", None, None
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        asyncio.run(tester.review(
+            "make a pong game", "assets/ball-sprite.png", tmp_path, before, model="m",
+            step_desc="[GENERATE-IMAGE: a 32x32 pixel ball sprite]", is_final_step=False,
+            generated_asset_path=asset,
+        ))
+        image_bearing = [m for m in seen["messages"]
+                          if isinstance(m.get("content"), list)
+                          and any(b.get("type") == "image_url" for b in m["content"])]
+        texts = " ".join(
+            b["text"] for m in image_bearing for b in m["content"] if b.get("type") == "text"
+        )
+        assert "don't match an 'NxN' mentioned in the brief" in texts
+        assert "pixel count" in texts
+
     def test_no_generated_asset_path_behaves_exactly_as_before(self, tmp_path, monkeypatch):
         before = tester.snapshot(tmp_path)
         self._no_script_evidence(monkeypatch)
@@ -755,9 +1356,11 @@ class TestReviewLooksAtGeneratedAsset:
                           and any(b.get("type") == "image_url" for b in m["content"])]
         assert image_bearing == []  # no crash/regression, no spurious image attached
 
-    def test_non_image_asset_path_is_not_attached(self, tmp_path, monkeypatch):
-        """EDITH-Animator produces .mp4 files -- not every generated asset
-        is a still image this code path can attach as an image_url."""
+    def test_unreadable_video_asset_path_is_not_attached(self, tmp_path, monkeypatch):
+        """A corrupted/unreadable video file (ffmpeg frame-extraction
+        fails) must degrade to no image attached, not a crash -- this
+        code path is format-agnostic (see cli_tools.view_image), so it's
+        the CONTENT, not the extension, that must gate the attach here."""
         before = tester.snapshot(tmp_path)
         asset = tmp_path / "assets" / "clip.mp4"
         asset.parent.mkdir()
@@ -772,8 +1375,8 @@ class TestReviewLooksAtGeneratedAsset:
         monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
 
         asyncio.run(tester.review(
-            "animate it", "assets/clip.mp4", tmp_path, before, model="m",
-            step_desc="[GENERATE-VIDEO: idle clip]", is_final_step=False,
+            "generate a clip", "assets/clip.mp4", tmp_path, before, model="m",
+            step_desc="[GENERATE-IMAGE: idle clip]", is_final_step=False,
             generated_asset_path=asset,
         ))
         image_bearing = [m for m in seen["messages"]

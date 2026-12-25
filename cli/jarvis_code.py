@@ -20,9 +20,8 @@ from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.styles import Style
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import Completer, Completion, WordCompleter
-from prompt_toolkit.patch_stdout import patch_stdout as pt_patch_stdout
 
-from .ui import (console, print_banner, print_startup, print_help,
+from .ui import (console, print_banner, print_startup, print_help, print_labeled_markdown,
                  show_diff, run_stats_start, run_stats_stop, emergency_reset_live)
 from .tools import preview_edit, is_viewable_media, grab_clipboard_image
 
@@ -458,7 +457,10 @@ def _load_role_models(args: argparse.Namespace) -> dict:
                                   "base_url": entry.get("base_url"),
                                   "start_command": entry.get("start_command"),
                                   "download_url": entry.get("download_url"),
-                                  "health_check_url": entry.get("health_check_url")}
+                                  "health_check_url": entry.get("health_check_url"),
+                                  "generation_params": entry.get("generation_params"),
+                                  "native_alpha": entry.get("native_alpha"),
+                                  "interactive_play": entry.get("interactive_play")}
 
     if args.coder_model:
         role_models["coder"] = {"model": args.coder_model, "context": args.coder_model_context}
@@ -480,11 +482,200 @@ def _load_role_models(args: argparse.Namespace) -> dict:
     return role_models
 
 
+# ── voice assistant mode ───────────────────────────────────────────────────────
+#
+# Per the user's explicit request: the normal typed REPL prompt stays
+# exactly as it always was -- you can still just type a task. Voice is an
+# ADDITIONAL capability layered on top, gated entirely by the orb's own
+# toggle switch (see cli.voice_orb_window._draw_toggle_switch): clicking
+# it ON starts recording a spoken query, clicking it OFF processes it.
+# This runs as a background asyncio task alongside the REPL's own prompt
+# loop, not instead of it -- `voice_lock` (an asyncio.Lock shared with
+# the REPL's own _run_task/_run_with_squad call sites) keeps a voice-
+# triggered run and a typed one from ever executing truly concurrently,
+# since both ultimately share the same squad/editor state. A voice turn's
+# own output goes to a small log file instead of the shared Rich console
+# (cli.voice_shell_window tails and displays it in its own collapsible
+# panel) specifically so it doesn't interleave with whatever the user is
+# busy typing in the actual terminal.
+
+def _start_voice_windows(voice_log_path: Path):
+    """Launch the orb + micro-shell windows as separate processes (see
+    their own module docstrings for why -- pygame/SDL wants the main
+    thread, and this process's main thread is busy with the REPL).
+    Returns (orb_proc, shell_proc, state_path, orb_control_path,
+    shell_control_path)."""
+    import subprocess
+
+    # Both child processes import pygame, which prints its own "Hello
+    # from the pygame community" banner at IMPORT time -- diagnosed live,
+    # twice: first the two subprocesses leaked it (fixed by redirecting
+    # their stdout/stderr below), then ONE MORE copy kept appearing
+    # because `from . import voice_orb_window` a few lines down runs
+    # THAT module's own top-level `import pygame` right here, in THIS
+    # process -- no subprocess redirection can catch something printed
+    # in-process. Setting the env var before that import (not just in
+    # the subprocesses' own env dict) silences it at the true source
+    # regardless of which process ends up importing pygame first.
+    os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+    from . import voice_orb_window as orb_mod
+
+    env = {**os.environ, "PYGAME_HIDE_SUPPORT_PROMPT": "1"}
+
+    state_path = voice_log_path.with_suffix(".orbstate.json")
+    state_path.write_text(json.dumps({"mode": "idle", "amplitude": 0.0, "quit": False}))
+    orb_control_path = Path(str(state_path) + ".control")
+
+    # DIAGNOSTIC: redirected to real log files instead of DEVNULL for now
+    # (still suppresses the pygame banner via the env var above) so a
+    # silent crash in either window process can actually be seen --
+    # DEVNULL was swallowing real tracebacks along with the banner noise.
+    orb_err_log = open(voice_log_path.with_suffix(".orb_stderr.log"), "w")
+    shell_err_log = open(voice_log_path.with_suffix(".shell_stderr.log"), "w")
+
+    orb_script = Path(__file__).resolve().parent / "voice_orb_window.py"
+    orb_proc = subprocess.Popen(
+        [sys.executable, str(orb_script), str(state_path)],
+        env=env, stdout=orb_err_log, stderr=subprocess.STDOUT,
+    )
+
+    shell_control_path = Path(str(voice_log_path) + ".control")
+    shell_control_path.write_text(json.dumps({"quit": False}))
+    voice_log_path.write_text("")
+    shell_script = Path(__file__).resolve().parent / "voice_shell_window.py"
+    shell_proc = subprocess.Popen(
+        [sys.executable, str(shell_script), str(voice_log_path),
+         str(orb_mod.WIN_W), str(orb_mod.WIN_H), str(orb_mod.MARGIN)],
+        env=env, stdout=shell_err_log, stderr=subprocess.STDOUT,
+    )
+    return orb_proc, shell_proc, state_path, orb_control_path, shell_control_path
+
+
+async def _voice_background_task(config: dict, run_coding_task, root: Path,
+                                  assistant_history: list[dict]) -> None:
+    import tempfile as _tempfile
+
+    from . import assistant, voice_io
+
+    voice_log_path = Path(_tempfile.gettempdir()) / f"jarvis_voice_log_{os.getpid()}.txt"
+    orb_proc, shell_proc, state_path, orb_control_path, shell_control_path = \
+        _start_voice_windows(voice_log_path)
+
+    def log(line: str) -> None:
+        with open(voice_log_path, "a") as f:
+            f.write(line + "\n")
+
+    def set_state(mode: str, amplitude: float = 0.0) -> None:
+        state_path.write_text(json.dumps({"mode": mode, "amplitude": amplitude, "quit": False}))
+
+    async def _wait_for_toggle(want_listening: bool, poll_interval: float = 0.08) -> None:
+        while True:
+            try:
+                clicked = bool(json.loads(orb_control_path.read_text()).get("listening"))
+            except Exception:
+                clicked = False  # orb hasn't created the file yet, or a read raced a write -- keep waiting
+            if clicked == want_listening:
+                return
+            await asyncio.sleep(poll_interval)
+
+    log("Jarvis voice assistant ready -- click the toggle to talk.")
+    try:
+        while True:
+            await _wait_for_toggle(True)
+
+            # Regression this directly fixes: diagnosed live -- any
+            # failure in this per-turn body (a too-short/empty recording,
+            # a transcription error, a TTS/playback glitch) used to
+            # propagate all the way out and crash the WHOLE assistant
+            # process, ending the session over one bad turn. Catch
+            # broadly here and just report + reset to idle instead.
+            try:
+                set_state("listening")
+                # Played BEFORE the mic actually starts (not overlapping
+                # it) so the chime itself is never picked up as speech --
+                # a clear, pleasant cue for exactly when the user can
+                # start talking, instead of them having to guess.
+                await asyncio.to_thread(voice_io.play_wav_bytes, voice_io.synthesize_listen_chime())
+                recorder = voice_io.MicRecorder()
+                recorder.start()
+                log("listening… (auto-stops once you finish talking)")
+
+                def _on_listen_amplitude(a: float, _set=set_state) -> None:
+                    _set("listening", a)
+
+                # Per the user's explicit request: a real speaking-agent
+                # flow -- one click starts it, then it auto-detects when
+                # you've finished (silence after real speech) rather than
+                # requiring a second click to mark the end of the
+                # utterance. Off-thread since this blocks on reading the
+                # mic in real time for the whole utterance.
+                wav_path = await asyncio.to_thread(
+                    recorder.record_until_silence, _on_listen_amplitude)
+                # The orb's own toggle knob only flips on a CLICK it sees
+                # itself -- since recording just auto-stopped without one,
+                # tell it directly so the switch doesn't keep showing "on"
+                # while we've already moved on to thinking/speaking.
+                orb_control_path.write_text(json.dumps({"listening": False}))
+
+                set_state("thinking")
+                log("transcribing…")
+                text = await asyncio.to_thread(voice_io.transcribe, wav_path)
+                try:
+                    os.unlink(wav_path)
+                except OSError:
+                    pass
+
+                if not text.strip():
+                    log("didn't catch anything -- try again")
+                    set_state("idle")
+                    continue
+
+                log(f"you said: {text}")
+                # No lock here -- run_coding_task (== _run_with_squad) already
+                # acquires voice_lock itself on the rare path where this
+                # actually delegates to the squad; acquiring it again here
+                # too would deadlock (asyncio.Lock isn't reentrant) the
+                # instant a voice query is actually a build/fix request.
+                reply = await assistant.handle(
+                    text, config["model"], config["max_tokens"], run_coding_task, root, log=log,
+                    history=assistant_history)
+                log(f"Jarvis: {reply}")
+
+                set_state("speaking", 0.0)
+                wav = await asyncio.to_thread(
+                    voice_io.synthesize_speech, reply, voice_io.detect_voice_id(reply))
+
+                def _on_amplitude(a: float, _set=set_state) -> None:
+                    _set("speaking", a)
+
+                await asyncio.to_thread(voice_io.play_wav_bytes, wav, _on_amplitude)
+                set_state("idle")
+            except Exception as e:
+                log(f"⚠ {type(e).__name__}: {e} -- try again")
+                set_state("idle")
+    except asyncio.CancelledError:
+        pass
+    finally:
+        state_path.write_text(json.dumps({"mode": "idle", "amplitude": 0.0, "quit": True}))
+        shell_control_path.write_text(json.dumps({"quit": True}))
+        for proc in (orb_proc, shell_proc):
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.terminate()
+        for p in (state_path, orb_control_path, shell_control_path, voice_log_path):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
 # ── REPL ──────────────────────────────────────────────────────────────────────
 
 async def repl(args: argparse.Namespace, task_override: str | None):
     from .codebase import scan, detect_language, list_all_files
     from . import squad
+    from . import assistant
 
     root = Path(args.root).resolve()
     if not root.is_dir():
@@ -572,6 +763,12 @@ async def repl(args: argparse.Namespace, task_override: str | None):
         role_models=role_models,
     )
     conversation: list[dict] = []
+    # Separate from `conversation` above (which is cli.squad's own internal
+    # cross-step coder state, cleared on every redesign) -- this is the
+    # lightweight assistant's own running chat memory, shared by BOTH the
+    # typed REPL and voice paths below, so a follow-up like "yes" answering
+    # a question Jarvis itself just asked still has that question in context.
+    assistant_history: list[dict] = []
     last_response: str = ""
     edit_gate = EditGate()
     if args.yes:
@@ -598,12 +795,34 @@ async def repl(args: argparse.Namespace, task_override: str | None):
         _interrupt_count += 1
         return _interrupt_count >= 2
 
-    async def _run_with_squad(text_expanded: str, images: list[dict]) -> str:
-        return await squad.run_task(
-            text_expanded, codebase_ctx, root, language, conversation,
-            edit_gate, config, images=images or None, interactive=interactive,
-            tester_enabled=tester_enabled,
-        )
+    # Shared between the normal typed REPL and the voice background task
+    # (when --voice is given) -- both ultimately drive the same squad/
+    # editor state via _run_with_squad, so this keeps a voice-triggered
+    # run and a typed one from ever executing truly concurrently. Typing
+    # still works instantly either way; a typed task just waits for a
+    # voice turn in progress to finish first, same as it would if you'd
+    # typed two tasks back to back.
+    voice_lock = asyncio.Lock()
+
+    async def _run_with_squad(text_expanded: str, images: list[dict] | None = None) -> str:
+        async with voice_lock:
+            return await squad.run_task(
+                text_expanded, codebase_ctx, root, language, conversation,
+                edit_gate, config, images=images or None, interactive=interactive,
+                tester_enabled=tester_enabled,
+            )
+
+    # ── voice assistant mode ─────────────────────────────────────────────────
+    # Per the user's explicit request: this does NOT replace the normal
+    # typed prompt below -- it's a background task running alongside it,
+    # gated entirely by the orb's own toggle switch. asyncio.run() (see
+    # main()) automatically cancels any still-running task like this one
+    # when repl() itself returns/raises, which runs its finally block
+    # (closing the orb/shell windows) -- no manual cleanup wiring needed
+    # here regardless of which of the branches below this function exits
+    # through.
+    if args.voice:
+        asyncio.create_task(_voice_background_task(config, _run_with_squad, root, assistant_history))
 
     # ── one-shot mode ─────────────────────────────────────────────────────────
     if task_override:
@@ -673,8 +892,49 @@ async def repl(args: argparse.Namespace, task_override: str | None):
                 ctx_budget=context_budget_chars,
             )
 
-            with pt_patch_stdout(raw=True):
-                last_response = await _run_with_squad(text, images)
+            # Per the user's explicit request: route the interactive
+            # prompt through the SAME lightweight assistant voice mode
+            # uses, rather than always going straight to the full squad
+            # pipeline -- diagnosed live, a plain informational question
+            # ("can you check my email now?") typed at the prompt burned
+            # 75% of the context budget and 50+ seconds on Gatherer/
+            # Architect overhead that a simple lookup never needed.
+            # delegate_to_coding_squad still reaches the real squad (via
+            # _run_with_squad, unchanged) for an actual build/fix request
+            # -- this only skips the heavyweight path for everything else.
+            # (One-shot mode -- `jarvis-code "task"` -- deliberately keeps
+            # going straight to the squad: it's been used all session for
+            # driving builds directly, and changing that could surprise
+            # existing scripted/CI usage.)
+            #
+            # Regression this directly fixes: diagnosed live -- after a
+            # squad task finished and Rescue-User's own nested
+            # PromptSession.prompt_async() "Happy with this solution?"
+            # prompt was answered, the main REPL's next prompt rendered
+            # broken/invisible. pt_patch_stdout(raw=True) used to exist
+            # here to coordinate with a separate persistent bottom-toolbar
+            # Application that ran CONCURRENTLY with the agent (see the
+            # removed status_app/_refresh_toolbar in this file's initial
+            # version) -- that concurrent Application no longer exists (the
+            # toolbar is now just this same session's own bottom_toolbar=,
+            # only live while THIS prompt itself is on screen), so patching
+            # stdout here no longer protects anything real; it only forces
+            # the WHOLE squad run -- including Rescue-User's own nested,
+            # terminal-owning Application deep inside it -- through an
+            # extra redirect layer with nothing left to coordinate with.
+            last_response = await assistant.handle(
+                text, config["model"], config["max_tokens"], _run_with_squad, root,
+                history=assistant_history, images=images)
+            print_labeled_markdown(f"\n[bold green]{assistant.CODENAME}:[/]", last_response)
+            # Cheap (a capped directory walk, no LLM call) -- refresh after
+            # EVERY turn, not just on /reset, so a squad delegation that
+            # just generated a new assets/*.png (see cli.squad's
+            # Mark42-Artist branch) is immediately @-mentionable without
+            # the user needing to know to /reset first. A turn that
+            # didn't touch the filesystem at all just re-finds the same
+            # list, so this is a no-op in the common case.
+            file_list[:] = list_all_files(root)
+            completer._files = file_list
         except KeyboardInterrupt:
             if _register_interrupt():
                 console.print("\n[dim]bye.[/]")
@@ -735,6 +995,7 @@ async def repl(args: argparse.Namespace, task_override: str | None):
 
         if low[0] == "/clear":
             conversation.clear()
+            assistant_history.clear()
             last_response = ""
             console.print("[green]  conversation cleared[/]")
             continue
@@ -746,6 +1007,7 @@ async def repl(args: argparse.Namespace, task_override: str | None):
                 file_list[:] = list_all_files(root)
                 completer._files = file_list
             conversation.clear()
+            assistant_history.clear()
             last_response = ""
             console.print(
                 f"[green]  re-scanned  ({len(codebase_ctx):,} chars, "
@@ -855,6 +1117,16 @@ def main():
     parser.add_argument("--headless", action="store_true",
                         help="Force Rescue-User's AI stand-in even with a real terminal attached "
                         "(default: auto-detected from stdin — no human prompt in scripted/CI runs)")
+    parser.add_argument("--voice", action="store_true",
+                        help="ADDS voice capability alongside the normal typed prompt (doesn't replace "
+                        "it -- you can still just type). Opens an animated orb window with a metal "
+                        "toggle switch: click it on to record a spoken query (offline Whisper "
+                        "transcription), click it off to process it through a lightweight assistant "
+                        "with tool access (search/Gmail/Calendar/Drive), which delegates to the full "
+                        "coding squad only for actual build/fix requests, then speaks the reply back "
+                        "(offline Piper TTS). A separate collapsible \"micro shell\" panel shows voice-"
+                        "turn output so it doesn't interleave with whatever you're typing. macOS only "
+                        "(uses ffmpeg for mic capture and OpenGL for the orb).")
     parser.add_argument("--max-cycles", type=int, default=10, metavar="N",
                         help="Max full squad cycles (Architect→Coder→Tester→User) before giving up "
                         "honestly instead of looping forever (default 10)")
@@ -906,7 +1178,7 @@ def main():
                         "{\"<role>\": {\"model\": \"...\", \"context\": N, \"base_url\": \"...\", "
                         "\"start_command\": [...], \"download_url\": \"...\", \"health_check_url\": "
                         "\"...\"}, ...} with role one of gatherer, spec, architect, coder, tester, user, "
-                        "artist, animator (see cli.squad.ROLE_NAMES) -- \"context\" is optional (omit "
+                        "artist (see cli.squad.ROLE_NAMES) -- \"context\" is optional (omit "
                         "for that model's own default/unconstrained context). \"base_url\" is optional "
                         "(see --coder-base-url) -- a role with one sends its requests to that externally-"
                         "managed server instead of LM Studio. \"start_command\" (a JSON array of argv "
@@ -924,19 +1196,47 @@ def main():
                         "jarvis which URL to poll to decide the server is ready -- REQUIRED for a role "
                         "whose server isn't llama-server (the default readiness check guesses an "
                         "llama-server-shaped sibling endpoint from \"base_url\", which does not hold for "
-                        "a different engine). The \"artist\"/\"animator\" roles (Mark42-Artist/"
-                        "EDITH-Animator -- optional, situational image/video generation driven by "
-                        "Mark2-Architect's own plan, see cli.architect.parse_asset_marker) are the "
-                        "common case needing all of this: they run NOT llama-server but stable-"
-                        "diffusion.cpp's `sd-server` binary (llama.cpp's own sibling project for "
-                        "GGUF-quantized diffusion image/video models -- LM Studio has no support for "
-                        "these at all), with \"base_url\" as the SERVER ROOT (e.g. "
+                        "a different engine). The \"artist\" role (Mark42-Artist -- optional, situational "
+                        "image generation driven by Mark2-Architect's own plan, see "
+                        "cli.architect.parse_asset_marker) is the common case needing all of this: it "
+                        "runs NOT llama-server but stable-diffusion.cpp's `sd-server` binary (llama.cpp's "
+                        "own sibling project for GGUF-quantized diffusion image models -- LM Studio has "
+                        "no support for these at all), with \"base_url\" as the SERVER ROOT (e.g. "
                         "\"http://127.0.0.1:8090\", not a specific endpoint) and \"health_check_url\" "
                         "pointed at its \"/sdcpp/v1/capabilities\" endpoint, e.g.: "
                         "{\"artist\": {\"model\": \"flux1-schnell\", \"base_url\": "
                         "\"http://127.0.0.1:8090\", \"start_command\": [\"/path/to/sd-server\", \"-m\", "
                         "\"/path/to/flux1-schnell-q4.gguf\", \"--port\", \"8090\"], \"health_check_url\": "
-                        "\"http://127.0.0.1:8090/sdcpp/v1/capabilities\"}}. Any role not listed keeps "
+                        "\"http://127.0.0.1:8090/sdcpp/v1/capabilities\"}}. Two further fields apply only "
+                        "to \"artist\": \"generation_params\" (optional, a JSON object merged "
+                        "into every request's sd-server \"sample_params\" -- e.g. a Turbo/distilled model's "
+                        "own fixed sigma schedule and CFG value, which cli.artist has no "
+                        "hardcoded per-model knowledge of: {\"custom_sigmas\": [1.0, 0.98, ..., 0.0], "
+                        "\"guidance\": {\"txt_cfg\": 1.0}}); \"native_alpha\" (optional, a boolean, default "
+                        "false) -- true for a model that genuinely outputs real alpha-channel transparency "
+                        "itself (e.g. Qwen-Image-2.1, per stable-diffusion.cpp's own docs) rather than the "
+                        "common case of a solid opaque background, so jarvis asks for it with the model's "
+                        "own documented phrasing and skips the chroma-key background-removal workaround "
+                        "(see cli.artist.generate) entirely -- leave this false/omitted for a model (e.g. "
+                        "FLUX) that has no native transparency concept, where the chroma-key workaround is "
+                        "still needed. One further field applies only to \"user\": \"interactive_play\" "
+                        "(optional, a boolean, default false) -- true makes Rescue-User's own configured "
+                        "model actually PLAY a final-step pygame program (press keys/move the mouse via "
+                        "synthetic pygame events, not just watch it run) and report what it found into "
+                        "Hulkbuster-Tester's own review, see cli.user_gate.play_and_report. Needs a model "
+                        "with real GUI-grounding/vision capability -- e.g. UI-TARS-7B-DPO (Apache-2.0, "
+                        "~4-5GB at Q4, small enough to run as its own always-resident \"base_url\"/"
+                        "\"start_command\" server, same pattern as \"artist\"): "
+                        "{\"user\": {\"model\": \"ui-tars-7b-dpo\", \"base_url\": "
+                        "\"http://127.0.0.1:8092/v1/chat/completions\", "
+                        "\"start_command\": [\"/path/to/llama-server\", \"-m\", \"/path/to/UI-TARS-7B-DPO-"
+                        "Q4_K_M.gguf\", \"--mmproj\", \"/path/to/mmproj-model-f16.gguf\", \"--host\", "
+                        "\"127.0.0.1\", \"--port\", \"8092\"], \"interactive_play\": true}}. Reusing the "
+                        "same model for Rescue-User's own headless text sign-off (the \"Approve: Yes/No\" "
+                        "persona) is unverified -- UI-TARS is tuned for GUI-grounding action output, not "
+                        "free-text review, so check the parsed verdict quality live before relying on it; "
+                        "keep a normal chat model on \"user\" instead if that matters more than play-testing "
+                        "for a given project. Any role not listed keeps "
                         "--model. --coder-model/--coder-model-context/--coder-base-url, when also given, "
                         "override just the \"coder\" entry from this file. Only ONE model -- LM-Studio-"
                         "managed OR an externally-managed role's own server -- is EVER resident at a "

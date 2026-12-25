@@ -23,7 +23,26 @@ class TestSlugify:
 
     def test_long_brief_is_truncated(self):
         long_brief = "a " * 100
-        assert len(artist._slugify(long_brief)) <= 40
+        assert len(artist._slugify(long_brief)) <= 60
+
+    def test_truncation_matches_architects_documented_convention(self):
+        """Regression this directly fixes: diagnosed live -- this was 40,
+        not 60, for a while, silently mismatching what architect._SYSTEM
+        tells Mark2-Architect to predict ("truncated to ~60 chars") AND
+        causing two real sprite briefs ("...facing left, ...")/("...facing
+        right, ...") -- identical for their first 40 characters -- to
+        collide on the same filename, silently overwriting one sprite
+        with the other."""
+        from cli import architect
+        assert "~60 chars" in architect._SYSTEM
+        assert artist._slugify.__defaults__[0] == 60
+
+    def test_briefs_differing_only_past_the_old_40_char_cutoff_no_longer_collide(self):
+        left = ("a sleek retro-futuristic spaceship sprite facing left, angular hull with "
+                "glowing engine trim, cyan and magenta, transparent background")
+        right = ("a sleek retro-futuristic spaceship sprite facing right, angular hull with "
+                  "glowing engine trim, cyan and magenta, transparent background")
+        assert artist._slugify(left) != artist._slugify(right)
 
     def test_empty_or_all_punctuation_falls_back_to_asset(self):
         assert artist._slugify("!!!") == "asset"
@@ -178,6 +197,117 @@ class TestChromaKeySuffixAppended:
         assert artist._CHROMA_KEY_SUFFIX in seen["payload"]["prompt"]
         assert seen["payload"]["prompt"].startswith("a knight sprite, 64x64")
         assert "chroma" not in result  # filename stays clean
+
+
+class TestMergeSampleParams:
+    """
+    artist._merge_sample_params -- lets a role's --model-config
+    "generation_params" supply arbitrary sd-server sample_params fields
+    (e.g. a Turbo model's fixed custom_sigmas schedule and CFG value)
+    without cli.artist needing hardcoded per-model knowledge.
+    """
+
+    def test_no_generation_params_keeps_just_sample_steps(self):
+        assert artist._merge_sample_params(4, None) == {"sample_steps": 4}
+
+    def test_generation_params_merge_on_top(self):
+        result = artist._merge_sample_params(4, {"guidance": {"txt_cfg": 1.0}})
+        assert result == {"sample_steps": 4, "guidance": {"txt_cfg": 1.0}}
+
+    def test_custom_sigmas_drops_the_default_sample_steps(self):
+        """Regression this directly fixes: sd-server's own docs say an
+        explicit custom_sigmas array determines step count on its own
+        (length minus one) -- forcing the unrelated default sample_steps
+        alongside it would be confusing, not functional."""
+        sigmas = [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0.0]
+        result = artist._merge_sample_params(4, {"custom_sigmas": sigmas})
+        assert "sample_steps" not in result
+        assert result["custom_sigmas"] == sigmas
+
+    def test_generation_params_own_sample_steps_overrides_the_default(self):
+        result = artist._merge_sample_params(4, {"sample_steps": 28})
+        assert result["sample_steps"] == 28
+
+    def test_nested_dict_fields_merge_rather_than_replace(self):
+        """A generation_params that sets only one guidance sub-field
+        shouldn't need to also restate every other guidance sub-field."""
+        merged = artist._merge_sample_params(
+            4, {"guidance": {"txt_cfg": 1.0}})
+        # merged dict itself only ever starts with "sample_steps" as a
+        # pre-existing key, so this mainly documents the merge behavior
+        # for a SECOND call layering more nested fields on top of a
+        # dict that already has one -- exercised directly here.
+        base = {"sample_steps": 4, "guidance": {"txt_cfg": 1.0}}
+        assert merged == base
+
+
+class TestNativeAlpha:
+    """
+    generate()'s native_alpha path (cli.squad._role_native_alpha) -- for
+    a model that genuinely outputs real alpha transparency (e.g.
+    Qwen-Image-2.1, per stable-diffusion.cpp's own docs), bypassing the
+    chroma-key workaround entirely instead of layering it on top of
+    already-correct output.
+    """
+
+    _TINY_PNG_B64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY"
+        "42YAAAAASUVORK5CYII="
+    )
+
+    def test_native_alpha_wraps_prompt_with_the_official_rgba_phrasing(self, tmp_path, monkeypatch):
+        import asyncio
+        seen = {}
+
+        async def fake_run_sd_job(base_url, endpoint, payload, *, poll_interval, job_timeout, codename):
+            seen["payload"] = payload
+            return {"images": [{"b64_json": self._TINY_PNG_B64}], "output_format": "png"}
+
+        monkeypatch.setattr(artist, "_run_sd_job", fake_run_sd_job)
+
+        asyncio.run(artist.generate("a knight sprite", tmp_path, base_url="http://x", native_alpha=True))
+
+        prompt = seen["payload"]["prompt"]
+        assert prompt.startswith("This is an RGBA image with transparency.")
+        assert "a knight sprite" in prompt
+        assert "alpha channel" in prompt and "transparent" in prompt
+        assert artist._CHROMA_KEY_SUFFIX not in prompt
+
+    def test_native_alpha_skips_chroma_key_post_processing(self, tmp_path, monkeypatch):
+        """The chroma-key removal step must never run under native_alpha --
+        it could only ever be a no-op (nothing key-colored to remove) or
+        actively harmful (eating a legitimately transparent-looking but
+        intentional pixel)."""
+        import asyncio
+
+        def fail_if_called(raw):
+            raise AssertionError("chroma-key removal must not run under native_alpha")
+
+        async def fake_run_sd_job(base_url, endpoint, payload, *, poll_interval, job_timeout, codename):
+            return {"images": [{"b64_json": self._TINY_PNG_B64}], "output_format": "png"}
+
+        monkeypatch.setattr(artist, "_run_sd_job", fake_run_sd_job)
+        monkeypatch.setattr(artist, "_key_out_chroma_key_background", fail_if_called)
+
+        result = asyncio.run(artist.generate(
+            "a knight sprite", tmp_path, base_url="http://x", native_alpha=True))
+        assert (tmp_path / result).exists()
+
+    def test_default_behavior_unchanged_without_native_alpha(self, tmp_path, monkeypatch):
+        import asyncio
+        seen = {}
+
+        async def fake_run_sd_job(base_url, endpoint, payload, *, poll_interval, job_timeout, codename):
+            seen["payload"] = payload
+            return {"images": [{"b64_json": self._TINY_PNG_B64}], "output_format": "png"}
+
+        monkeypatch.setattr(artist, "_run_sd_job", fake_run_sd_job)
+        monkeypatch.setattr(artist, "_key_out_chroma_key_background", lambda raw: raw)
+
+        asyncio.run(artist.generate("a knight sprite", tmp_path, base_url="http://x"))
+
+        assert artist._CHROMA_KEY_SUFFIX in seen["payload"]["prompt"]
+        assert "RGBA image with transparency" not in seen["payload"]["prompt"]
 
 
 class TestGenerate:

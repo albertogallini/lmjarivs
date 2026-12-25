@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import agent as coding_agent
+from . import skills
 from . import tools as cli_tools
 from .ui import console, run_stats_update_ctx, run_stats_update_model
 
@@ -37,22 +38,29 @@ _SEARCH_TOOL_NAMES = ("search_web", "search_github")
 # simply not bother, without ever needing to claim it "cannot access"
 # something that's one cheap tool call away.
 _READ_ONLY_TOOL_NAMES = ("read_file", "list_files", "search_codebase")
-_GATHERER_TOOL_NAMES = _SEARCH_TOOL_NAMES + _READ_ONLY_TOOL_NAMES
+_GATHERER_TOOL_NAMES = _SEARCH_TOOL_NAMES + _READ_ONLY_TOOL_NAMES + ("read_skill",)
 _GATHERER_TOOLS = [t for t in cli_tools.OPENAI_TOOLS if t["function"]["name"] in _GATHERER_TOOL_NAMES]
 _MAX_SEARCH_CALLS = 3
 
 _SYSTEM = f"""You are {CODENAME}, the reconnaissance subagent on an AI engineering squad (the
-others are Mark2-Architect, BleedingEdge-Coder, Hulkbuster-Tester, and Rescue-User). Your only job:
+others are Mark2-Architect, BleedingEdge-Coder, Hulkbuster-Tester, Rescue-User, and one
+asset-generation specialist, Mark42-Artist, who generates real image files directly). Your only job:
 decide whether this task would benefit from external research -- prior art on GitHub, documentation,
 or known error messages via web search -- and if so, gather it, BEFORE anyone designs or writes code.
+
+A task that asks ONLY for a generated image (no app/program wrapping it) is a completely normal,
+in-scope squad task -- Mark42-Artist handles it directly later in the pipeline. Never say the squad
+"can't generate images" or that this "isn't a coding task" -- that is not your call to make and it is
+simply wrong; just judge, the same way you would for any other task, whether external research would
+help (usually not, for a pure asset-generation request) and say so briefly.
 
 If the task is a small, self-contained change with no real external unknowns, say so plainly and do
 NOT search just to search -- a wasted lookup costs the squad time for nothing. You have search_web
 (Google) and search_github available, plus read-only read_file/list_files/search_codebase if a quick
 look at the real codebase would help you judge whether outside research is actually needed (e.g.
 confirming a library isn't already imported, or a function doesn't already exist) -- up to
-{_MAX_SEARCH_CALLS} tool calls total, of ANY of these. Use them only when they'd change your answer;
-do not read files or search just to be thorough.
+{_MAX_SEARCH_CALLS} tool calls total, of ANY of these (read_skill included, see below). Use them only
+when they'd change your answer; do not read files or search just to be thorough.
 
 You cannot view images (no view_image tool) and you do NOT design or write code -- a reference image
 to compare against, or any deep code analysis, is Mark2-Architect/BleedingEdge-Coder/Hulkbuster-
@@ -82,8 +90,10 @@ async def gather(
             f"\n\nA previous squad attempt stalled for this reason -- your first pass may have "
             f"missed something, or searched the wrong thing: {feedback}"
         )
+    skills_block = skills.discovery_block("squad:scout")
+    system_content = f"{_SYSTEM}\n\n{skills_block}" if skills_block else _SYSTEM
     messages = [
-        {"role": "system", "content": _SYSTEM},
+        {"role": "system", "content": system_content},
         {"role": "user", "content": user_msg},
     ]
     console.print(f"  [dim]{CODENAME} deciding whether research is needed…[/]")

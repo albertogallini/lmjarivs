@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio, base64, json, os, re, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
+from . import skills
 from .ui import show_tool_call, show_tool_result
 
 MAX_FILE_READ  = 12000   # chars
@@ -441,6 +442,62 @@ def search_github(query: str, search_type: str = "repositories", num_results: in
         "query": query, "search_type": search_type, "num_results": num_results,
     })
 
+# ── Gmail / Calendar via in-repo MCP servers (read + create only) ─────────────
+# Per the user's explicit request: read-only + create capability (drafts,
+# new events) only -- no send_email, no delete/update of anything. That
+# boundary is enforced by which tools exist below, not just the OAuth
+# scope (see google_workspace_auth.py's own docstring for why the scope
+# alone can't express "create-only").
+
+_GMAIL_SERVER_CMD = [sys.executable, str(Path(__file__).resolve().parent.parent / "mcp_gmail_server.py")]
+_gmail_client = _MCPStdioClient(_GMAIL_SERVER_CMD)
+
+def search_emails(query: str = "", max_results: int = 10) -> str:
+    return _gmail_client.call_tool("search_emails", {"query": query, "max_results": max_results})
+
+def get_email(message_id: str) -> str:
+    return _gmail_client.call_tool("get_email", {"message_id": message_id})
+
+def create_email_draft(to: str, subject: str, body: str) -> str:
+    return _gmail_client.call_tool("create_email_draft", {"to": to, "subject": subject, "body": body})
+
+_CALENDAR_SERVER_CMD = [sys.executable, str(Path(__file__).resolve().parent.parent / "mcp_calendar_server.py")]
+_calendar_client = _MCPStdioClient(_CALENDAR_SERVER_CMD)
+
+def list_calendar_events(time_min: str = "", time_max: str = "", max_results: int = 10,
+                          calendar_id: str = "primary") -> str:
+    return _calendar_client.call_tool("list_calendar_events", {
+        "time_min": time_min, "time_max": time_max, "max_results": max_results,
+        "calendar_id": calendar_id,
+    })
+
+def get_calendar_event(event_id: str, calendar_id: str = "primary") -> str:
+    return _calendar_client.call_tool("get_calendar_event", {
+        "event_id": event_id, "calendar_id": calendar_id,
+    })
+
+def create_calendar_event(summary: str, start: str, end: str, description: str = "",
+                           location: str = "", attendees: str = "",
+                           calendar_id: str = "primary") -> str:
+    return _calendar_client.call_tool("create_calendar_event", {
+        "summary": summary, "start": start, "end": end, "description": description,
+        "location": location, "attendees": attendees, "calendar_id": calendar_id,
+    })
+
+# ── Google Drive via an in-repo MCP server (read-only) ────────────────────────
+# Read-only, unlike Gmail/Calendar's read+create -- diagnosed live: adding
+# the drive.file scope for creation broke files.list() silently (see
+# google_workspace_auth.py's docstring for the full story).
+
+_GDRIVE_SERVER_CMD = [sys.executable, str(Path(__file__).resolve().parent.parent / "mcp_gdrive_server.py")]
+_gdrive_client = _MCPStdioClient(_GDRIVE_SERVER_CMD)
+
+def search_drive_files(query: str = "", max_results: int = 15) -> str:
+    return _gdrive_client.call_tool("search_drive_files", {"query": query, "max_results": max_results})
+
+def get_drive_file(file_id: str) -> str:
+    return _gdrive_client.call_tool("get_drive_file", {"file_id": file_id})
+
 # ── view_image: let a vision-capable model actually SEE a generated image ─────
 
 # Regression this directly fixes: diagnosed live on a black-hole-simulation
@@ -456,7 +513,7 @@ VIEW_IMAGE_MARKER = "[[JARVIS_VIEW_IMAGE]]"
 
 _IMAGE_EXTS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 _GIF_EXT = ".gif"
-_VIDEO_EXTS = {".mp4", ".mov"}
+_VIDEO_EXTS = {".mp4", ".mov", ".webm"}
 _MAX_IMAGE_BYTES = 5 * 1024 * 1024  # cap on what's worth inlining as base64
 
 
@@ -515,7 +572,7 @@ def view_image(path: str, root: Path) -> str:
             image_path, mime = tmp_path, "image/png"
         else:
             return (f"[error: {path} is not a supported image/animation format "
-                     f"— use .png/.jpg/.jpeg/.webp/.gif/.mp4/.mov]")
+                     f"— use .png/.jpg/.jpeg/.webp/.gif/.mp4/.mov/.webm]")
 
         data = image_path.read_bytes()
         if len(data) > _MAX_IMAGE_BYTES:
@@ -528,6 +585,49 @@ def view_image(path: str, root: Path) -> str:
     finally:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink()
+
+
+# ── open_in_preview: pop a file up on screen via macOS's own Preview app ───────
+
+# Per the user's explicit request: view_image feeds an image/frame to the
+# MODEL so an agent can reason about it, but the user themselves often just
+# wants the actual file to pop up on their own screen (e.g. right after the
+# squad generates an image/PDF via voice) — that's what macOS's Preview.app
+# is for, and it's already installed on every Mac, so no new dependency.
+_PREVIEWABLE_EXTS = _IMAGE_EXTS.keys() | {_GIF_EXT, ".pdf", ".tiff", ".tif", ".bmp", ".heic"}
+
+# A video file (e.g. .webm, .mp4) is NOT something Preview.app itself
+# plays -- Preview is an image/PDF viewer; the actual macOS video player
+# is QuickTime Player (launched via plain `open path`, letting Launch
+# Services pick whatever's actually registered for the format, rather
+# than forcing a specific app that doesn't support it). Kept as a
+# separate set so the function below can pick the right
+# launch strategy per extension instead of guessing one command for both.
+_PLAYABLE_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".m4v"}
+
+
+def open_in_preview(path: str, root: Path) -> str:
+    try:
+        full = _safe_path(path, root)
+    except ValueError as e:
+        return f"[error: {e}]"
+    if not full.is_file():
+        return f"[error: {path} does not exist]"
+    ext = full.suffix.lower()
+    if ext in _PLAYABLE_VIDEO_EXTS:
+        command, launcher_name = ["open", str(full)], "the system default video player"
+    elif ext in _PREVIEWABLE_EXTS:
+        command, launcher_name = ["open", "-a", "Preview", str(full)], "Preview"
+    else:
+        return (f"[error: {path} is not an image/PDF/video this can open — "
+                 f"use an actual file viewer tool instead]")
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        return f"[error: could not launch {launcher_name}: {e}]"
+    if result.returncode != 0:
+        return f"[error: {launcher_name} failed to open {path}: {result.stderr.strip()[:200]}]"
+    return f"Opened {path} in {launcher_name}."
 
 
 PASTED_IMAGE_DIR = ".jarvis_pasted"
@@ -676,6 +776,175 @@ TOOLS = [
         },
     },
     {
+        "name": "search_emails",
+        "description": "Search Gmail messages (read-only). Use Gmail search syntax, e.g. "
+                        "'from:alice subject:invoice is:unread newer_than:7d'.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Gmail search query; empty lists recent mail"},
+                "max_results": {"type": "integer", "description": "Default 10, max 10"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "get_email",
+        "description": "Fetch the full plain-text body of one Gmail message by id (from search_emails).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "string", "description": "Gmail message id"},
+            },
+            "required": ["message_id"],
+        },
+    },
+    {
+        "name": "create_email_draft",
+        "description": "Create a Gmail DRAFT, saved in Drafts -- this never sends anything; there is no "
+                        "send tool available.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "description": "Recipient email address"},
+                "subject": {"type": "string", "description": "Subject line"},
+                "body": {"type": "string", "description": "Plain-text body"},
+            },
+            "required": ["to", "subject", "body"],
+        },
+    },
+    {
+        "name": "list_calendar_events",
+        "description": "List upcoming Google Calendar events (read-only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "time_min": {"type": "string", "description": "RFC3339 timestamp; empty = now"},
+                "time_max": {"type": "string", "description": "RFC3339 timestamp; empty = no upper bound"},
+                "max_results": {"type": "integer", "description": "Default 10, max 20"},
+                "calendar_id": {"type": "string", "description": "Default 'primary'"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "get_calendar_event",
+        "description": "Fetch full details of one calendar event by id (from list_calendar_events).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "string", "description": "Event id"},
+                "calendar_id": {"type": "string", "description": "Default 'primary'"},
+            },
+            "required": ["event_id"],
+        },
+    },
+    {
+        "name": "create_calendar_event",
+        "description": "Create a new Google Calendar event -- there is no update/delete tool available, "
+                        "only create.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "Event title"},
+                "start": {"type": "string", "description": "RFC3339 start datetime"},
+                "end": {"type": "string", "description": "RFC3339 end datetime"},
+                "description": {"type": "string", "description": "Optional notes"},
+                "location": {"type": "string", "description": "Optional location"},
+                "attendees": {"type": "string", "description": "Optional comma-separated emails to invite"},
+                "calendar_id": {"type": "string", "description": "Default 'primary'"},
+            },
+            "required": ["summary", "start", "end"],
+        },
+    },
+    {
+        "name": "search_drive_files",
+        "description": "Search Google Drive by filename (read-only). Plain text searches filenames; "
+                        "Drive query syntax (e.g. \"name contains 'x'\") also works.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search text or Drive query; empty lists recent files"},
+                "max_results": {"type": "integer", "description": "Default 15, max 15"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "get_drive_file",
+        "description": "Read a Drive file's text content by id (from search_drive_files) -- handles Google "
+                        "Docs, PDFs, and Word files.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_id": {"type": "string", "description": "Drive file id"},
+            },
+            "required": ["file_id"],
+        },
+    },
+    {
+        "name": "read_skill",
+        "description": "Fetch the full step-by-step procedure for one of the learned skills listed in the "
+                        "'Available learned skills' block of the system prompt -- that listing only has a "
+                        "one-line description, this returns the actual guidance (what went wrong before, what "
+                        "to do differently) to actually follow this turn.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "The skill's name, exactly as listed"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "propose_skill_update",
+        "description": "Stage a new or revised learned skill as a DRAFT (never live/active yet) -- call this "
+                        "after a mistake was pointed out, a correction was given, or the user explicitly asks "
+                        "you to remember/learn something. POLICY: there must be exactly ONE skill per MCP "
+                        "tool (gmail, calendar, drive, ...) or squad role -- before using a new `name`, check "
+                        "the 'Available learned skills' listing for ANY existing skill about the same tool or "
+                        "topic, even loosely, and if one exists pass its exact `name` so it gets revised "
+                        "(version bumped, merged/reshaped in place) instead of creating a near-duplicate. "
+                        "Never create a second skill for a topic that already has one. Always write "
+                        "`description`/`triggers`/`body` in ENGLISH, even when the conversation itself is in "
+                        "another language -- this is required both for consistency and because the "
+                        "duplicate-detection check can only compare skills written in the same language. "
+                        "Write the body as a compact bullet/numbered list (one instruction per line), "
+                        "never prose paragraphs -- a non-bulleted body is rejected outright. Keep it "
+                        "concise (reshape/replace existing points rather than piling on new ones) so "
+                        "the overall skill corpus stays small -- bodies over roughly "
+                        f"{skills.MAX_SKILL_BODY_TOKENS} tokens are rejected outright and must be "
+                        "condensed and resubmitted, so summarize/merge rather than appending another "
+                        "incident on top of the existing ones. After calling this, tell the user "
+                        "what you'd like to save and why, in plain language -- do NOT call "
+                        "approve_skill_draft unless they explicitly agree.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "kebab-case skill name, e.g. 'gmail-search'"},
+                "description": {"type": "string", "description": "One-line summary shown in the skill listing"},
+                "triggers": {"type": "string", "description": "Comma-separated keywords that should surface this skill"},
+                "applies_to": {"type": "string", "description": "Who this is for, e.g. 'assistant' or 'all'"},
+                "body": {"type": "string", "description": "The full procedure, as Markdown"},
+                "source_failure": {"type": "string", "description": "What went wrong that motivated this skill/revision"},
+            },
+            "required": ["name", "description", "triggers", "applies_to", "body", "source_failure"],
+        },
+    },
+    {
+        "name": "approve_skill_draft",
+        "description": "Promote a drafted skill (from propose_skill_update) to a live, active skill -- call "
+                        "this ONLY after the user has explicitly agreed to save it. Never call this on your "
+                        "own initiative.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "The draft's name, exactly as proposed"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
         "name": "view_image",
         "description": "Actually LOOK at an image, GIF, or video file this task produced (a plot, chart, "
                         "animation, screenshot) — you are a vision-capable model and can genuinely see it, "
@@ -688,6 +957,21 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Path to the image/gif/video (relative to project root)"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "open_in_preview",
+        "description": "Pop an image, PDF, or video up on the user's own screen (images/PDFs via macOS's "
+                        "Preview app, videos via the system's default video player) — for when the USER wants "
+                        "to actually see a file themselves (e.g. right after an image/video was generated), as "
+                        "opposed to view_image, which only feeds the file to a model for analysis. Supports "
+                        ".png/.jpg/.jpeg/.webp/.gif/.pdf/.tiff/.bmp/.heic/.mp4/.mov/.webm/.m4v.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the image/PDF/video (relative to project root)"},
             },
             "required": ["path"],
         },
@@ -719,6 +1003,36 @@ def dispatch(name: str, args: dict, root: Path) -> str:
                              args.get("num_results", 5))
     if name == "view_image":
         return view_image(args.get("path",""), root)
+    if name == "open_in_preview":
+        return open_in_preview(args.get("path",""), root)
+    if name == "search_emails":
+        return search_emails(args.get("query",""), args.get("max_results", 10))
+    if name == "get_email":
+        return get_email(args.get("message_id",""))
+    if name == "create_email_draft":
+        return create_email_draft(args.get("to",""), args.get("subject",""), args.get("body",""))
+    if name == "list_calendar_events":
+        return list_calendar_events(args.get("time_min",""), args.get("time_max",""),
+                                    args.get("max_results", 10), args.get("calendar_id", "primary"))
+    if name == "get_calendar_event":
+        return get_calendar_event(args.get("event_id",""), args.get("calendar_id", "primary"))
+    if name == "create_calendar_event":
+        return create_calendar_event(
+            args.get("summary",""), args.get("start",""), args.get("end",""),
+            args.get("description",""), args.get("location",""), args.get("attendees",""),
+            args.get("calendar_id", "primary"))
+    if name == "search_drive_files":
+        return search_drive_files(args.get("query",""), args.get("max_results", 15))
+    if name == "get_drive_file":
+        return get_drive_file(args.get("file_id",""))
+    if name == "read_skill":
+        return skills.read_skill(args.get("name",""))
+    if name == "propose_skill_update":
+        return skills.propose_skill_update(
+            args.get("name",""), args.get("description",""), args.get("triggers",""),
+            args.get("applies_to",""), args.get("body",""), args.get("source_failure",""))
+    if name == "approve_skill_draft":
+        return skills.approve_skill_draft(args.get("name",""))
     return f"[unknown tool: {name}]"
 
 

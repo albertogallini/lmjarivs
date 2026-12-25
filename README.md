@@ -35,7 +35,7 @@ different incentives:
 Mark1-Gatherer → FRIDAY-Spec → Mark2-Architect → BleedingEdge-Coder ⇄ Hulkbuster-Tester → Rescue-User
                                       │                                                        │
                                       ▼                                                        │
-                         Mark42-Artist / EDITH-Animator                                        │
+                                Mark42-Artist                                                  │
                               (situational, see below)                                         │
                                                                                                  │
         ◄──────────────────────── feedback escalates backward on repeated failure ◄─────────────┘
@@ -68,24 +68,21 @@ result isn't good enough and asking how many more cycles to try.
 
 ## Generated game art
 
-Two further roles exist but are **not** part of the fixed pipeline above —
-they run only when a step actually calls for them:
+One further role exists but is **not** part of the fixed pipeline above — it
+runs only when a step actually calls for it:
 
 - **Mark42-Artist** — generates an image (sprite, background, texture) from a
   text brief.
-- **EDITH-Animator** — generates/animates video from a text brief, optionally
-  given an existing image to animate (image-to-video).
 
 Mark2-Architect decides this itself, per step, while designing the plan —
 inferred from the Definition of Done's own "Visual assets:" line (added
 whenever the task has distinct, named visual entities a player/viewer needs
 to tell apart) or the task directly. A step that needs a real asset is marked
-`STEP n: [GENERATE-IMAGE: brief]` / `STEP n: [GENERATE-VIDEO: brief,
-source=path]` instead of a code instruction, and `cli.squad` routes it to
-Mark42-Artist/EDITH-Animator instead of the Coder. A later code step that
-*loads* that asset stays a normal code step.
+`STEP n: [GENERATE-IMAGE: brief]` instead of a code instruction, and
+`cli.squad` routes it to Mark42-Artist instead of the Coder. A later code
+step that *loads* that asset stays a normal code step.
 
-Both talk to an externally-managed [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
+Mark42-Artist talks to an externally-managed [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
 `sd-server` process — llama.cpp's own sibling project for GGUF-quantized
 diffusion models (LM Studio has no support for these at all; a diffusion
 denoiser is an architecturally different kind of model from an
@@ -119,6 +116,7 @@ own:
       "--listen-ip", "127.0.0.1", "--listen-port", "8090"
     ],
     "health_check_url": "http://127.0.0.1:8090/sdcpp/v1/capabilities"
+  },
   }
 }
 ```
@@ -155,7 +153,46 @@ jarvis-code --model-config config.json --max-cycles 20 "build a game"
 ```
 
 Requires [LM Studio](https://lmstudio.ai) running locally with at least one
-model loaded (or loadable via `lms load`).
+model loaded (or loadable via `lms load`). That's everything the core squad
+(research → spec → design → code → test → sign-off) needs — Mark42-Artist
+and the `sd-server` it depends on (below) is entirely optional and is only
+ever touched by a task that actually asks for generated art.
+
+### Optional: image generation (Mark42-Artist)
+
+This role talks to [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s
+`sd-server` — llama.cpp's own sibling project, for GGUF-quantized diffusion
+models (LM Studio has no support for these). It is a separate binary jarvis
+does **not** fetch or build for you — clone and build it yourself:
+
+```bash
+git clone https://github.com/leejet/stable-diffusion.cpp --recursive
+cd stable-diffusion.cpp && cmake -B build && cmake --build build --config Release
+```
+
+Then add an `"artist"` entry to your `--model-config` pointing at the
+resulting `build/bin/sd-server` and a diffusion `.gguf` model — see the
+worked example in [Generated game art](#generated-game-art) above. Skip this
+entirely if you don't need generated art: jarvis never looks for `sd-server`
+unless a task actually requires it, and reports a clear, actionable message
+(not a crash) if one does and no `"artist"` entry is configured.
+
+### Optional: browser play-verification (HTML/Canvas/SVG projects)
+
+Hulkbuster-Tester/Rescue-User can actually PLAY a browser-based deliverable
+(click/hover through it, not just load it) the same way they already play a
+pygame-based one — via a real headless Chromium instead of a real pygame
+window. Requires [Playwright](https://playwright.dev/python/)'s browser
+binary, which `pip install -e .` alone does not fetch:
+
+```bash
+playwright install chromium
+```
+
+Skip this if you don't need it: every browser-play check fails soft (no
+screenshots, no play evidence, never a crash) when Chromium isn't installed —
+Hulkbuster-Tester just falls back to code review alone, the same as before
+this capability existed.
 
 ## Development
 
