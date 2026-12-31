@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import agent as coding_agent
+from . import decision
 from . import skills
 from . import spec
 from . import tools as cli_tools
@@ -127,6 +128,69 @@ _FOUNDATIONAL_VIOLATION_MARKER = "FOUNDATIONAL VIOLATION"
 
 def _is_foundational_violation(text: str) -> bool:
     return _FOUNDATIONAL_VIOLATION_MARKER in text.upper()
+
+
+# Regression this fixes: diagnosed live -- a generated sprite with a
+# genuinely, correctly transparent background (confirmed directly from the
+# PNG's own pixel data: alpha=0 at every background pixel) was repeatedly
+# CHALLENGEd as having "a solid purple/lavender background, not transparent",
+# triggering an endless regenerate-and-fail loop across many cycles (burning
+# the squad's whole cycle budget without ever reaching later steps). Root
+# cause: a diffusion model has no reason to care what RGB value it paints
+# into a fully-transparent (alpha=0) pixel -- that channel doesn't affect its
+# training loss -- so it fills those pixels with plausible-looking but
+# meaningless color, and whatever flattens the RGBA image for a vision
+# model's own encoder (most multimodal vision towers ingest RGB only and
+# silently drop alpha) shows that leftover color as if it were real,
+# opaque background. A vision model literally cannot perceive alpha from
+# that flattened view -- no amount of prompting fixes this, it needs real,
+# deterministic pixel data instead. This computes that directly from the
+# file so it can be stated as ground truth alongside the image, the same
+# way captured screenshots are already asserted as "VERIFIED" ground truth
+# elsewhere in this module.
+def _alpha_transparency_summary(path: Path) -> str | None:
+    """
+    Returns a short, factual, ground-truth sentence describing whether
+    `path` (a generated image asset) actually has a transparent background,
+    measured directly from its alpha channel -- or None if it has no alpha
+    channel at all (nothing deterministic to report; the vision model's own
+    visual judgment is the only signal available either way). Never raises:
+    any failure to open/inspect the file also returns None, leaving the
+    caller with the same vision-only judgment as before this existed.
+    """
+    try:
+        from PIL import Image
+        img = Image.open(path)
+        if img.mode != "RGBA":
+            return "ALPHA CHANNEL CHECK (measured directly from the file, not a visual guess): this image has NO alpha channel at all -- it is fully opaque, so it cannot have a transparent background no matter what it looks like."
+        alpha = img.split()[-1]
+        lo, hi = alpha.getextrema()
+        w, h = img.size
+        corners_transparent = all(
+            img.getpixel((x, y))[3] == 0
+            for x, y in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))
+        )
+        if hi == 0:
+            return ("ALPHA CHANNEL CHECK (measured directly from the file): every pixel is fully "
+                    "transparent (alpha=0 everywhere) -- the entire image is invisible, not just its "
+                    "background. This is a genuine failure regardless of how it looks when flattened.")
+        if corners_transparent and lo == 0:
+            return ("ALPHA CHANNEL CHECK (measured directly from the file's actual pixel data, not a "
+                    "visual guess): the background/corner pixels ARE genuinely fully transparent "
+                    "(alpha=0). Diffusion models paint meaningless, arbitrary RGB color into "
+                    "fully-transparent pixels (that channel doesn't affect their training loss), and "
+                    "most vision encoders drop the alpha channel entirely when looking at an image -- "
+                    "so a solid color may be VISIBLE in this attached image where the background "
+                    "actually IS transparent. Trust this measurement over how the background looks by "
+                    "eye: do NOT challenge this step for a visibly-colored background if this check "
+                    "confirms transparency.")
+        return (f"ALPHA CHANNEL CHECK (measured directly from the file): this image's alpha channel "
+                f"ranges {lo}-{hi} and its corners are NOT fully transparent -- the background is at "
+                f"least partly opaque. This IS a genuine transparency failure if the brief requires a "
+                f"transparent background.")
+    except Exception:
+        return None
+
 
 _MAX_TRANSCRIPT_CHARS = 20000
 _MAX_TOOL_RESULT_CHARS = 1500
@@ -241,6 +305,18 @@ def _discover_test_command(root: Path, changed_files: list[str] | None = None) -
         )
         if has_tests:
             found.append(d)
+
+    # Flat-layout projects (no tests/ or test/ subdirectory at all --
+    # diagnosed live via a synthetic challenge where test_existing.py
+    # sat directly at the project root) keep their test_*.py files right
+    # beside the code instead of in a dedicated subdirectory. Scoped to
+    # root's own immediate top level only (glob, not rglob) so this can
+    # never pick up an unrelated subpackage's tests the way scanning the
+    # whole tree would -- same invariant the loop above already enforces.
+    found += sorted(
+        p for p in root.glob("test_*.py")
+        if p.is_file() and p not in found
+    )
 
     if not found:
         return None
@@ -705,6 +781,7 @@ async def review(
     images: list[dict] | None = None, generated_asset_path: Path | None = None,
     interactive_play: bool = False, user_play_model: str | None = None,
     user_play_base_url: str | None = None, play_verification_failures: int = 0,
+    decision_model: str | None = None, decision_base_url: str | None = None,
 ) -> Verdict:
     """
     Independently re-verify what BleedingEdge-Coder just claimed to have
@@ -787,6 +864,20 @@ async def review(
     set whenever play was required but failed, on EITHER path, so
     cli.squad can advance its own counter regardless of how review()
     ultimately ruled this cycle.
+
+    `decision_model`/`decision_base_url` (see cli.squad._decision_role --
+    both default to None, so every existing caller is unaffected) name an
+    optional, fast secondary classifier (see cli.decision's own module
+    docstring, e.g. Intern-Decision-4B) consulted at two points ONLY: when
+    a CHALLENGE's own text carries no "FOUNDATIONAL VIOLATION" marker
+    (giving the marker-based heuristic a second, independent chance to
+    catch a genuine foundational violation the small review model didn't
+    think to phrase that way) and when this function's own verdict comes
+    back unparseable/inconclusive even after the forced follow-up (giving
+    a real classification instead of blindly defaulting to CHALLENGE).
+    Neither call can ever downgrade an already-confident PASS, or flip a
+    CHALLENGE to PASS, or vice versa -- it only adds information at a
+    point this function already had none.
     """
     after_snapshot = snapshot(root)
     changed_files = _diff_snapshots(before_snapshot, after_snapshot)
@@ -1027,6 +1118,10 @@ async def review(
                 {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
             ]})
             console.print(f"  [dim]🧪 {CODENAME} looking at the generated asset[/]")
+            if step_desc and "transparent" in step_desc.lower():
+                alpha_summary = _alpha_transparency_summary(generated_asset_path)
+                if alpha_summary is not None:
+                    messages.append({"role": "user", "content": alpha_summary})
     if screenshots:
         try:
             frame_blocks: list[dict] = []
@@ -1232,13 +1327,45 @@ async def review(
     # already correctly verified from a real screenshot.
     verdict_kind = _parse_pass_challenge(text)
     if verdict_kind is not None:
+        foundational = verdict_kind == "CHALLENGE" and _is_foundational_violation(text)
+        if verdict_kind == "CHALLENGE" and not foundational and decision_model and decision_base_url:
+            # The marker-based heuristic above found nothing -- give
+            # Intern-Decision (see this function's own docstring) an
+            # independent second look before concluding this is an
+            # ordinary issue. Best-effort: None (not configured, or the
+            # call failed) leaves `foundational` exactly as already
+            # determined above.
+            kind = await decision.classify(
+                f"{evidence}\n\nCHALLENGE just raised: {text}\n\n"
+                f"{decision.FOUNDATIONAL_VIOLATION_CRITERIA}",
+                ["ORDINARY ISSUE", "FOUNDATIONAL VIOLATION"],
+                model=decision_model, base_url=decision_base_url,
+            )
+            if kind == "FOUNDATIONAL VIOLATION":
+                console.print(f"  [dim]🧪 {decision.CODENAME} independently classified this "
+                               f"CHALLENGE as a foundational violation.[/]")
+                foundational = True
         return Verdict(verdict_kind, text, changed_files, test_output, play_report=play_report,
                         play_required=play_required, play_verification_failed=play_verification_failed,
-                        foundational_violation=(verdict_kind == "CHALLENGE"
-                                                 and _is_foundational_violation(text)))
+                        foundational_violation=foundational)
     # Still unparseable after the forced follow-up -- an inconclusive
-    # verdict is NOT evidence the task is actually done. Default to
-    # CHALLENGE (unverified), the asymmetric-risk-safe side.
+    # verdict is NOT evidence the task is actually done. Before defaulting
+    # to CHALLENGE (unverified, the asymmetric-risk-safe side), give
+    # Intern-Decision one fast, independent classification attempt on the
+    # SAME evidence this function already gathered -- a real answer here
+    # beats a blind conservative guess.
+    if decision_model and decision_base_url:
+        fallback = await decision.classify(
+            evidence, ["PASS", "CHALLENGE"], model=decision_model, base_url=decision_base_url)
+        if fallback is not None:
+            console.print(f"  [dim]🧪 {CODENAME}'s own verdict was inconclusive -- "
+                           f"{decision.CODENAME} classified the evidence as {fallback}.[/]")
+            return Verdict(
+                fallback,
+                f"{fallback}: ({CODENAME}'s own response was inconclusive/truncated; "
+                f"{decision.CODENAME} classified the evidence directly. Original response: {text[:200]!r})",
+                changed_files, test_output, play_report=play_report, play_required=play_required,
+                play_verification_failed=play_verification_failed)
     return Verdict("CHALLENGE",
                     f"({CODENAME}'s response was inconclusive/truncated -- treating as unverified "
                     f"rather than assuming it passed: {text[:300]!r})",

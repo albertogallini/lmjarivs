@@ -42,6 +42,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.key_binding import KeyBindings
 
 from . import agent as coding_agent
+from . import decision
 from . import skills
 from . import spec
 from . import tester as tester_mod
@@ -1056,11 +1057,20 @@ directly, pixel-by-eye, and put the specific visual critique in "Additional comm
 point in the whole squad where an actual end user's eye is the final check before the task is reported
 done -- use it for real, concrete feedback, not a rubber stamp."""
 
+# See review_headless's own docstring, fourth regression: how many extra
+# "stop reasoning, just answer" nudges to give a stalled/unparseable
+# response before giving up and defaulting to NOT approved. Bounded and
+# small, same family as every other escalation knob in this module/
+# cli.squad (e.g. CODER_ATTEMPTS_PER_PLAN) -- a flaky review call gets a
+# few independent chances, not an unbounded retry loop.
+_HEADLESS_NUDGE_RETRIES = 2
+
 
 async def review_headless(
     task: str, answer: str, tester_verdict, *, model: str, max_tokens: int = 512,
     done_spec: str | None = None, root: Path | None = None, images: list[dict] | None = None,
     play_report: str | None = None, play_required: bool = False,
+    decision_model: str | None = None, decision_base_url: str | None = None,
 ) -> UserRuling:
     """
     Regression: diagnosed live running the squad against a pygame black-
@@ -1099,6 +1109,24 @@ async def review_headless(
     transcript of disproven attempts" principle cli.squad's redesign path
     already applies to BleedingEdge-Coder.
 
+    Fourth regression, diagnosed live running the squad against a
+    synthetic bug-fix challenge, same model: the ONE nudge retry above
+    still wasn't always enough -- this persona would repeatedly fall into
+    an unproductive self-doubt loop ("Wait, I should check... Wait, one
+    more check...") while judging an ALREADY-correct, ALREADY-passing
+    result, tripping _stream_llm's stall detector again even with a
+    generous max_tokens (so token budget wasn't the limiter). Every
+    failure here is expensive upstream: a false NOT-approved sends
+    cli.squad.run_task back to re-invoke BleedingEdge-Coder against code
+    that was never actually broken, which then tends to produce its own
+    confused, self-contradictory final-answer text -- burning a whole
+    squad cycle on pure review-call flakiness, not a real finding. The
+    nudge retry is now attempted up to _HEADLESS_NUDGE_RETRIES times, each
+    at temperature=0.0 (greedy) rather than 0.2 -- less room to branch
+    into a fresh "wait, let me reconsider" tangent -- giving the stall
+    detector several independent chances to land on the plain three-line
+    format before this falls back to the conservative default below.
+
     cli.tester.review and the old cli.vision.arbitrate both already guard
     against the general reasoning-model-never-answers failure mode with
     one forced, reasoning-free follow-up; review_headless mirrors that,
@@ -1133,6 +1161,14 @@ async def review_headless(
     play_report at all. Unlike review_interactive (see its own
     docstring), there is no real human here to independently verify
     instead, so this is a hard rejection, not just a warning.
+
+    `decision_model`/`decision_base_url` (see cli.squad._decision_role,
+    the same optional fast classifier cli.tester.review also consults --
+    both default to None, so every existing caller is unaffected) are
+    used at the SAME two kinds of moment as there: giving a rejection
+    that carries no "FOUNDATIONAL VIOLATION" marker a second, independent
+    classification pass, and giving an unparseable/truncated response a
+    real classification instead of the conservative not-approved default.
     """
     if play_required and not play_report:
         return UserRuling(
@@ -1232,7 +1268,30 @@ async def review_headless(
         # verdict worth trusting, same posture cli.tester.review and
         # cli.spec.define already apply to their own stall_reason.
         ruling = None if stall_reason is not None else _parse_structured_verdict((text or "").strip())
-        if ruling is None:
+        # Fourth regression, diagnosed live running the squad against the
+        # synthetic cart.py challenge on qwen/qwen3.5-9b: even with
+        # max_tokens raised to a generous 8192 (so token budget wasn't the
+        # limiter), this persona would repeatedly fall into an
+        # unproductive self-doubt loop ("Wait, I should check... Wait,
+        # one more check... Wait, is there a risk...") while judging an
+        # ALREADY-correct, ALREADY-passing result -- tripping
+        # _stream_llm's own stall detector before ever reaching
+        # "Approve:". A single nudge retry wasn't always enough to break
+        # the pattern, and every failure here is expensive upstream: a
+        # false "NOT approved" sends cli.squad.run_task back to re-invoke
+        # BleedingEdge-Coder against code that was never actually broken,
+        # which then tends to produce its own confused, self-contradictory
+        # final-answer text -- burning a whole squad cycle on pure review-
+        # call flakiness, not a real finding. Retry the nudge up to
+        # _HEADLESS_NUDGE_RETRIES times, forcing temperature to 0.0 on
+        # each attempt (deterministic, greedy decoding) rather than 0.2 --
+        # less room to branch into a fresh "wait, let me reconsider"
+        # tangent -- giving the stall detector multiple independent
+        # chances to land on the plain three-line format before this
+        # falls back to the conservative NOT-approved default.
+        for _ in range(_HEADLESS_NUDGE_RETRIES):
+            if ruling is not None:
+                break
             # Resubmit the ORIGINAL question plus a blunt nudge -- NOT the
             # first attempt's own rambling appended as prior context. A
             # retry that includes the model's own unproductive reasoning
@@ -1246,7 +1305,7 @@ async def review_headless(
             run_stats_update_ctx(coding_agent._ctx_chars(nudge_messages))
             run_stats_update_model(model)
             text, _, stall_reason = await coding_agent._stream_llm(
-                {"model": model, "temperature": 0.2, "max_tokens": max_tokens, "messages": nudge_messages})
+                {"model": model, "temperature": 0.0, "max_tokens": max_tokens, "messages": nudge_messages})
             ruling = None if stall_reason is not None else _parse_structured_verdict((text or "").strip())
     except Exception as e:
         # Regression, diagnosed live on a Pong run: this used to fail OPEN
@@ -1269,7 +1328,38 @@ async def review_headless(
             f"approved rather than assuming it passed; this is not confirmation of a bug, only "
             f"that verification failed to run.)"))
     if ruling is not None:
+        if decision_model and decision_base_url and not ruling.approved and not ruling.foundational_violation:
+            # The marker-based heuristic found nothing in "Request
+            # changes" -- give Intern-Decision (see this function's own
+            # docstring) an independent second look before settling for
+            # an ordinary rejection. Best-effort: a None result (not
+            # configured, or the call failed) leaves `ruling` untouched.
+            kind = await decision.classify(
+                f"{user_text}\n\nRejection reason: {ruling.feedback}\n\n"
+                f"{decision.FOUNDATIONAL_VIOLATION_CRITERIA}",
+                ["ORDINARY ISSUE", "FOUNDATIONAL VIOLATION"],
+                model=decision_model, base_url=decision_base_url,
+            )
+            if kind == "FOUNDATIONAL VIOLATION":
+                console.print(f"  [dim]🛡 {decision.CODENAME} independently classified this "
+                               f"rejection as a foundational violation.[/]")
+                ruling.foundational_violation = True
         return ruling
+    if decision_model and decision_base_url:
+        # Still unparseable/truncated after the clean retry -- before
+        # defaulting to NOT approved (the asymmetric-risk-safe side),
+        # give Intern-Decision one fast, independent classification
+        # attempt on the SAME evidence this function already assembled.
+        fallback = await decision.classify(
+            user_text, ["APPROVE", "REJECT"], model=decision_model, base_url=decision_base_url)
+        if fallback is not None:
+            console.print(f"  [dim]🛡 {CODENAME}'s own review was inconclusive -- "
+                           f"{decision.CODENAME} classified the evidence as {fallback}.[/]")
+            return UserRuling(
+                approved=(fallback == "APPROVE"),
+                feedback=("Approved." if fallback == "APPROVE" else (
+                    f"({CODENAME}'s own response was inconclusive/truncated; {decision.CODENAME} "
+                    f"classified the evidence as REJECT. Original response: {(text or '')[:200]!r})")))
     # Still unparseable/truncated after the clean retry -- treat as
     # unverified rather than assuming approval slipped through.
     return UserRuling(approved=False, feedback=(

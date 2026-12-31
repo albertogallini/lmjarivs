@@ -2895,6 +2895,7 @@ async def run(
     context_budget: int = 36000,
     confirm_edit: "Callable[[str, dict, Path], Awaitable[bool]] | None" = None,
     images: list[dict] | None = None,
+    protected_files: frozenset[str] | None = None,
 ) -> str:
     """
     Run the coding agent. Mutates conversation in place.
@@ -2913,6 +2914,17 @@ async def run(
     pasted via Ctrl+C/@-mention in the REPL) — see cli.jarvis_code's
     clipboard paste handling and cli.tools.view_image for the same block
     shape used mid-task.
+
+    protected_files, if given, are root-relative paths edit_file/write_file
+    must never touch for this task (see the guard below) — e.g. a hidden/
+    pre-existing regression suite the task text already says not to modify.
+    Diagnosed live: a plain "do not modify test_existing.py" sentence in the
+    task prose was not enough — under repeated test-failure pressure the
+    model rewrote the test file anyway to match its own broken
+    implementation instead of fixing the implementation. The same
+    instruction, enforced as a hard pre-dispatch BLOCKED guard (same family
+    as the write_file-exists guard just below) instead of left to the model
+    to keep honoring under pressure, can't be rationalized away mid-task.
     """
     _set_context_window(context_budget)
     system = _build_system(codebase_ctx, root, language, context_budget)
@@ -3501,6 +3513,31 @@ async def run(
                         })
                         run_stats_tick_tool()
                         continue
+
+            # ── protected-file guard ────────────────────────────────────────
+            # Deterministic, same family as the existing-file write_file
+            # guard just below -- see `protected_files`'s own docstring
+            # above for why a prose-only "do not modify X" instruction
+            # wasn't enough under repeated test-failure pressure.
+            if protected_files and name in ("edit_file", "write_file"):
+                target_path = root / args.get("path", "")
+                protected_resolved = {(root / pf).resolve() for pf in protected_files}
+                if target_path.resolve() in protected_resolved:
+                    result = (
+                        f"[BLOCKED: {name} refused — {args.get('path', '')} is protected for this "
+                        f"task and must not be modified. If the task's real fix requires a change "
+                        f"here, that's a sign the bug is actually elsewhere (e.g. in the "
+                        f"implementation, not the test) — re-read the protected file to understand "
+                        f"what it expects, then fix the code it's testing instead.]"
+                    )
+                    console.print(f"  [bold red]{name} BLOCKED[/] — {args.get('path', '')} is protected for this task")
+                    show_tool_result(name, result, ok=False)
+                    conversation.append({
+                        "role": "tool", "tool_call_id": tc["id"],
+                        "content": result,
+                    })
+                    run_stats_tick_tool()
+                    continue
 
             # ── existing-file write_file guard ────────────────────────────
             # write_file is for brand-new files only. Any edit to a file that

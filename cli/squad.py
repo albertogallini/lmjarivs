@@ -108,14 +108,18 @@ from . import agent as coding_agent
 from . import architect, artist, coder, scout, spec, tester, user_gate
 from .ui import console, print_labeled_markdown, run_stats_reset
 
-# The seven squad roles a model can be independently assigned to -- see
+# The eight squad roles a model can be independently assigned to -- see
 # cli.jarvis_code's --model-config. Keys into config["role_models"].
 # "artist" is the one situational, non-pipeline role (see this module's
 # own docstring) -- included here so it gets the SAME externally-managed-
 # server lifecycle machinery (_role_base_url/_role_start_command/
 # _ensure_role, all already generic over any role string) as every other
-# role, at zero extra cost.
-ROLE_NAMES = ("gatherer", "spec", "architect", "coder", "tester", "user", "artist")
+# role, at zero extra cost. "decision" is a second situational role (see
+# _decision_role/cli.decision's own module docstring) -- UNLIKE every
+# other entry here, it deliberately never goes through _ensure_role at
+# all (see _decision_role's own docstring for why), so only its "model"/
+# "base_url" fields are ever actually read.
+ROLE_NAMES = ("gatherer", "spec", "architect", "coder", "tester", "user", "artist", "decision")
 
 # Internal escalation tuning -- deliberately small and NOT CLI-exposed, so
 # each hop in the backward cascade stays a small, bounded step rather than
@@ -225,6 +229,35 @@ def _role_native_alpha(config: dict, role: str) -> bool:
     common case, and every model that doesn't document this support, e.g.
     FLUX) keeps the chroma-key path."""
     return bool((config.get("role_models") or {}).get(role, {}).get("native_alpha"))
+
+
+def _decision_role(config: dict) -> tuple[str, str] | None:
+    """
+    The (model, base_url) configured for the optional "decision" role --
+    see cli.jarvis_code's --model-config and cli.decision's own module
+    docstring for the full rationale. Reached directly by
+    cli.tester.review/cli.user_gate.review_headless via a plain HTTP call
+    (see cli.decision.classify), like Mark42-Artist/the "user" interactive-
+    play role's own externally-managed server (see _role_base_url) --
+    NEVER through _ensure_role's shared model-swap machinery, unlike every
+    other role in ROLE_NAMES. That matters: this role's whole point is to
+    run resident ALONGSIDE whatever the squad's primary model currently
+    is (it's small and fast specifically so that's cheap), so forcing it
+    through the same "only one model resident at a time" teardown/reload
+    dance every other role swap uses would be actively counterproductive.
+
+    Unlike every other role helper in this module, there is no sensible
+    default-model fallback here: silently reusing the squad's own shared
+    model as a second "vote" on its own verdict would add real latency
+    with no genuine second opinion, defeating the entire point of a fast,
+    independent classifier. Returns None (the common case) unless BOTH
+    "model" and "base_url" are explicitly configured for this role --
+    cli.tester.review/cli.user_gate.review_headless treat None identically
+    to this role never having existed at all.
+    """
+    entry = (config.get("role_models") or {}).get("decision") or {}
+    model, base_url = entry.get("model"), entry.get("base_url")
+    return (model, base_url) if model and base_url else None
 
 
 def _role_interactive_play(config: dict, role: str) -> bool:
@@ -636,6 +669,43 @@ def _runtime_error_task_text(task: str, test_output: str) -> str:
     )
 
 
+_FALSE_NO_CHANGES_PREFIXES = (
+    "⚠️ **No files were actually modified.**",
+    "⚠️ **File edits were attempted but every one failed",
+)
+
+
+def _final_answer_for_approval(answer: str, verdict: "tester.Verdict") -> str:
+    """
+    Regression: diagnosed live on a synthetic bug-fix challenge -- the
+    actual fix landed correctly in an EARLIER cycle, Hulkbuster-Tester
+    verified it against real test evidence, and Rescue-User approved it.
+    But the LAST cycle's own BleedingEdge-Coder sub-call made no edit of
+    its own (correctly -- nothing was left to fix) and its local, per-call
+    cli.agent.run()._finalize banner ("No files were actually modified...")
+    only tracks THAT call's own edit attempts, with no visibility into
+    earlier cycles -- so the task's final, approved answer opened with a
+    flatly false "nothing was changed" claim, even though verdict.
+    changed_files (diffed against before_snapshot, taken once before the
+    very first cycle -- see run_task's own before_snapshot) proves real
+    files WERE changed over the course of this task. Same principle the
+    rest of this module already applies (trust the deterministic snapshot
+    diff over any single turn's own claimed text, e.g. the step_desc-and-
+    not-changed_files gate in tester.review): once approved, if the raw
+    answer opens with one of these known false-negative banners while
+    changed_files says otherwise, replace it with an accurate one instead
+    of forwarding a self-contradicting result to the caller.
+    """
+    if verdict.changed_files and answer.lstrip().startswith(_FALSE_NO_CHANGES_PREFIXES):
+        return (
+            f"✅ Task completed -- {', '.join(verdict.changed_files)} changed, verified by "
+            f"{tester.CODENAME} and approved by {user_gate.CODENAME}. (The last cycle's own "
+            f"summary below incorrectly claimed nothing had changed -- it hadn't made a NEW edit "
+            f"that round, but earlier cycles already had.)\n\n---\n\n" + answer
+        )
+    return answer
+
+
 def _more_cycles_suggestion(verdict: "tester.Verdict", steps: list[str], step_index: int) -> tuple[str, int]:
     """
     Honest, state-based suggestion for run_task's give-up prompt (see
@@ -681,6 +751,10 @@ async def run_task(
     plain questions, or when `tester_enabled` is False.
     """
     model = config["model"]
+    # See cli.agent.run's own `protected_files` docstring: root-relative
+    # paths the Coder must never touch for this task, enforced as a hard
+    # pre-dispatch guard rather than left to prose in `task` alone.
+    protected_files = config.get("protected_files")
     max_cycles = config.get("max_cycles", DEFAULT_MAX_CYCLES)
     vlm_model = config.get("vlm_model") or user_gate.DEFAULT_VLM_MODEL
     # See _coder_context_budget's own docstring for the regression this
@@ -701,6 +775,7 @@ async def run_task(
             task, codebase_ctx, root, language, conversation,
             model=coder_model, max_tokens=config["max_tokens"], max_rounds=config["max_rounds"],
             context_budget=coder_context_budget, confirm_edit=confirm_edit, images=images,
+            protected_files=protected_files,
         )
 
     await _ensure_role(config, "gatherer")
@@ -975,6 +1050,7 @@ async def run_task(
                 task_text, codebase_ctx, root, language, conversation,
                 model=coder_model, max_tokens=config["max_tokens"], max_rounds=config["max_rounds"],
                 context_budget=coder_context_budget, confirm_edit=confirm_edit, images=pending_images,
+                protected_files=protected_files,
             )
             pending_images = None  # only ever attached to the first coder turn of a fresh conversation
         coder_attempts_this_plan += 1
@@ -1014,6 +1090,7 @@ async def run_task(
             # to this process's agent.LMSTUDIO_URL global, so it needs this
             # URL spelled out explicitly regardless of which case applies.
             user_base_url = _role_base_url(config, "user") or coding_agent._DEFAULT_LMSTUDIO_URL
+        decision_role = _decision_role(config)
         # tester.review() prints its own "reviewing…" announcement.
         verdict = await tester.review(
             task, answer, root, before_snapshot, conversation,
@@ -1023,6 +1100,8 @@ async def run_task(
             interactive_play=_role_interactive_play(config, "user"),
             user_play_model=user_model, user_play_base_url=user_base_url,
             play_verification_failures=play_verification_failures,
+            decision_model=decision_role[0] if decision_role else None,
+            decision_base_url=decision_role[1] if decision_role else None,
         )
         # Track regardless of PASS/CHALLENGE -- review()'s own post-cap
         # fallthrough (see MAX_PLAY_VERIFICATION_RETRIES) can still PASS
@@ -1135,11 +1214,13 @@ async def run_task(
             user_gate.review_headless(task, answer, verdict, model=user_model,
                                        max_tokens=config["max_tokens"], done_spec=done_spec,
                                        root=root, images=images, play_report=verdict.play_report,
-                                       play_required=verdict.play_required)
+                                       play_required=verdict.play_required,
+                                       decision_model=decision_role[0] if decision_role else None,
+                                       decision_base_url=decision_role[1] if decision_role else None)
         )
         if ruling.approved:
             user_gate._stop_launched_viewer()
-            return answer
+            return _final_answer_for_approval(answer, verdict)
 
         print_labeled_markdown(f"[bold yellow]🛡 {user_gate.CODENAME} requests changes:[/]", ruling.feedback)
         known_issues.append(ruling.feedback)

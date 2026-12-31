@@ -1658,6 +1658,145 @@ class TestStaleOldStringGuard:
         assert (tmp_path / "a.py").read_text() == "x = 2\n"
 
 
+class TestProtectedFileGuard:
+    """
+    Regression: diagnosed live running the squad against a synthetic
+    SWE-bench-style challenge whose task prose said "do not modify
+    test_existing.py" -- under repeated test-failure pressure the model
+    rewrote the test file anyway to match its own broken implementation
+    instead of fixing the implementation. A prose-only instruction isn't
+    enough; `protected_files` enforces it as a hard pre-dispatch guard,
+    same family as the existing-file write_file guard right above this.
+    """
+
+    def test_edit_file_on_a_protected_path_is_blocked_and_file_is_untouched(self, tmp_path, monkeypatch):
+        from cli import agent as coding_agent
+
+        (tmp_path / "cart.py").write_text("bug = True\n")
+        (tmp_path / "test_existing.py").write_text("def test_x(): pass\n")
+
+        calls = [
+            (None, [{
+                "id": "c1", "type": "function",
+                "function": {"name": "edit_file",
+                             "arguments": json.dumps({
+                                 "path": "test_existing.py",
+                                 "old_string": "def test_x(): pass\n",
+                                 "new_string": "def test_x(): assert True\n",
+                             })},
+            }], None),
+            ("Done — I was blocked from modifying the protected test file, so I left it "
+             "untouched. The task is complete.", None, None),
+        ]
+
+        async def fake_stream_llm(payload, printer=None):
+            return calls.pop(0)
+
+        monkeypatch.setattr(coding_agent, "_stream_llm", fake_stream_llm)
+
+        conv: list[dict] = []
+        asyncio.run(coding_agent.run(
+            "fix cart.py", "", tmp_path, "Python", conv,
+            model="m", max_tokens=100, max_rounds=5, context_budget=10000,
+            protected_files=frozenset({"test_existing.py"}),
+        ))
+
+        tool_results = [m["content"] for m in conv if m.get("role") == "tool"]
+        assert any("[BLOCKED:" in str(c) and "protected" in str(c) for c in tool_results), \
+            f"expected a protected-file BLOCKED message; got: {tool_results}"
+        assert (tmp_path / "test_existing.py").read_text() == "def test_x(): pass\n"
+
+    def test_write_file_on_a_protected_path_is_also_blocked(self, tmp_path, monkeypatch):
+        from cli import agent as coding_agent
+
+        (tmp_path / "test_existing.py").write_text("def test_x(): pass\n")
+
+        calls = [
+            (None, [{
+                "id": "c1", "type": "function",
+                "function": {"name": "write_file",
+                             "arguments": json.dumps({
+                                 "path": "test_existing.py", "content": "def test_x(): assert True\n",
+                             })},
+            }], None),
+            ("Done — I was blocked from overwriting the protected test file, so I left it untouched. The task is complete.", None, None),
+        ]
+
+        async def fake_stream_llm(payload, printer=None):
+            return calls.pop(0)
+
+        monkeypatch.setattr(coding_agent, "_stream_llm", fake_stream_llm)
+
+        conv: list[dict] = []
+        asyncio.run(coding_agent.run(
+            "fix cart.py", "", tmp_path, "Python", conv,
+            model="m", max_tokens=100, max_rounds=5, context_budget=10000,
+            protected_files=frozenset({"test_existing.py"}),
+        ))
+
+        assert (tmp_path / "test_existing.py").read_text() == "def test_x(): pass\n"
+
+    def test_edits_elsewhere_are_unaffected_by_an_unrelated_protected_file(self, tmp_path, monkeypatch):
+        from cli import agent as coding_agent
+
+        (tmp_path / "cart.py").write_text("x = 1\n")
+        (tmp_path / "test_existing.py").write_text("def test_x(): pass\n")
+
+        calls = [
+            (None, [{
+                "id": "c1", "type": "function",
+                "function": {"name": "edit_file",
+                             "arguments": json.dumps({
+                                 "path": "cart.py", "old_string": "x = 1\n", "new_string": "x = 2\n",
+                             })},
+            }], None),
+            ("Done — cart.py now sets x = 2 after applying the real edit to the unprotected file. The task is complete.", None, None),
+        ]
+
+        async def fake_stream_llm(payload, printer=None):
+            return calls.pop(0)
+
+        monkeypatch.setattr(coding_agent, "_stream_llm", fake_stream_llm)
+
+        conv: list[dict] = []
+        asyncio.run(coding_agent.run(
+            "fix cart.py", "", tmp_path, "Python", conv,
+            model="m", max_tokens=100, max_rounds=5, context_budget=10000,
+            protected_files=frozenset({"test_existing.py"}),
+        ))
+
+        assert (tmp_path / "cart.py").read_text() == "x = 2\n"
+
+    def test_no_protected_files_means_no_guard_at_all(self, tmp_path, monkeypatch):
+        from cli import agent as coding_agent
+
+        (tmp_path / "a.py").write_text("x = 1\n")
+
+        calls = [
+            (None, [{
+                "id": "c1", "type": "function",
+                "function": {"name": "edit_file",
+                             "arguments": json.dumps({
+                                 "path": "a.py", "old_string": "x = 1\n", "new_string": "x = 2\n",
+                             })},
+            }], None),
+            ("Done — a.py now sets x = 2 after applying the real edit with no protected files configured. The task is complete.", None, None),
+        ]
+
+        async def fake_stream_llm(payload, printer=None):
+            return calls.pop(0)
+
+        monkeypatch.setattr(coding_agent, "_stream_llm", fake_stream_llm)
+
+        conv: list[dict] = []
+        asyncio.run(coding_agent.run(
+            "fix a.py", "", tmp_path, "Python", conv,
+            model="m", max_tokens=100, max_rounds=5, context_budget=10000,
+        ))
+
+        assert (tmp_path / "a.py").read_text() == "x = 2\n"
+
+
 class TestRereadVsRedundantReadDeadlock:
     """
     Regression: diagnosed live running the squad against the blackhole-sim

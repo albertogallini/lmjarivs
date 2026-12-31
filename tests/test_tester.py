@@ -86,6 +86,111 @@ class TestFoundationalViolationDetection:
         assert result.foundational_violation is False
 
 
+class TestDecisionModelWiring:
+    """
+    Per the user's own suggestion: an optional, fast secondary classifier
+    role (cli.decision, e.g. Intern-Decision-4B) can be consulted at two
+    points where review() otherwise has no real signal of its own -- a
+    CHALLENGE with no "FOUNDATIONAL VIOLATION" marker in its text, and a
+    verdict that's still unparseable after the forced follow-up. Fully
+    optional: decision_model/decision_base_url default to None, and
+    cli.decision.classify must never even be called in that case.
+    """
+
+    def test_not_configured_never_calls_classify(self, tmp_path, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "CHALLENGE: the score never increments.", None, None
+
+        async def fail_if_called(*a, **kw):
+            raise AssertionError("decision.classify should not be called when not configured")
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(tester.decision, "classify", fail_if_called)
+
+        result = asyncio.run(tester.review("build a game", "done", tmp_path, {}, model="m"))
+        assert result.verdict == "CHALLENGE"
+        assert result.foundational_violation is False
+
+    def test_corroborates_foundational_violation_when_marker_absent(self, tmp_path, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "CHALLENGE: built a completely different thing than specified.", None, None
+
+        async def fake_classify(evidence, candidates, *, model, base_url, max_tokens=16):
+            assert candidates == ["ORDINARY ISSUE", "FOUNDATIONAL VIOLATION"]
+            assert model == "decider" and base_url == "http://d"
+            # Regression: without this grounding, a classifier sees only two bare
+            # labels next to a real problem and has every reason to pick whichever
+            # sounds more serious -- live-diagnosed to misfire on ordinary bugs.
+            assert tester.decision.FOUNDATIONAL_VIOLATION_CRITERIA in evidence
+            return "FOUNDATIONAL VIOLATION"
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(tester.decision, "classify", fake_classify)
+
+        result = asyncio.run(tester.review(
+            "build a game", "done", tmp_path, {}, model="m",
+            decision_model="decider", decision_base_url="http://d"))
+        assert result.verdict == "CHALLENGE"
+        assert result.foundational_violation is True
+
+    def test_does_not_flip_an_ordinary_challenge_when_decision_model_disagrees(self, tmp_path, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "CHALLENGE: the score never increments.", None, None
+
+        async def fake_classify(evidence, candidates, *, model, base_url, max_tokens=16):
+            return "ORDINARY ISSUE"
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(tester.decision, "classify", fake_classify)
+
+        result = asyncio.run(tester.review(
+            "build a game", "done", tmp_path, {}, model="m",
+            decision_model="decider", decision_base_url="http://d"))
+        assert result.foundational_violation is False
+
+    def test_never_consulted_when_marker_already_present(self, tmp_path, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "CHALLENGE: FOUNDATIONAL VIOLATION -- wrong approach entirely.", None, None
+
+        async def fail_if_called(*a, **kw):
+            raise AssertionError("decision.classify should not be called when the marker is already present")
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(tester.decision, "classify", fail_if_called)
+
+        result = asyncio.run(tester.review(
+            "build a game", "done", tmp_path, {}, model="m",
+            decision_model="decider", decision_base_url="http://d"))
+        assert result.foundational_violation is True
+
+    def test_rescues_an_unparseable_verdict(self, tmp_path, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "I'm really not sure about this one, hard to say either way.", None, None
+
+        async def fake_classify(evidence, candidates, *, model, base_url, max_tokens=16):
+            assert candidates == ["PASS", "CHALLENGE"]
+            return "PASS"
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(tester.decision, "classify", fake_classify)
+
+        result = asyncio.run(tester.review(
+            "build a game", "done", tmp_path, {}, model="m",
+            decision_model="decider", decision_base_url="http://d"))
+        assert result.verdict == "PASS"
+        assert tester.decision.CODENAME in result.detail
+
+    def test_unparseable_verdict_without_decision_model_keeps_old_default(self, tmp_path, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "I'm really not sure about this one, hard to say either way.", None, None
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        result = asyncio.run(tester.review("build a game", "done", tmp_path, {}, model="m"))
+        assert result.verdict == "CHALLENGE"
+        assert "inconclusive" in result.detail
+
+
 class TestSkillsWiring:
     def test_read_skill_tool_is_available(self):
         names = {t["function"]["name"] for t in tester._EVIDENCE_TOOLS}
@@ -277,6 +382,22 @@ class TestDiscoverTestCommand:
         cmd = tester._discover_test_command(tmp_path, changed_files=["sorting/algorithms.py"])
         assert "sorting" in cmd
         assert "sieve" not in cmd
+
+    def test_finds_flat_layout_test_file_at_project_root(self, tmp_path):
+        (tmp_path / "test_existing.py").write_text("def test_x(): pass\n")
+        cmd = tester._discover_test_command(tmp_path)
+        assert cmd is not None
+        assert "pytest" in cmd
+        assert "test_existing.py" in cmd
+
+    def test_flat_layout_test_file_does_not_pick_up_nested_packages_tests(self, tmp_path):
+        (tmp_path / "test_existing.py").write_text("def test_x(): pass\n")
+        d = tmp_path / "vendored" / "tests"
+        d.mkdir(parents=True)
+        (d / "test_vendored.py").write_text("def test_x(): pass\n")
+        cmd = tester._discover_test_command(tmp_path)
+        assert "test_existing.py" in cmd
+        assert "vendored" not in cmd
 
 
 class TestRunScriptCheckFallback:
@@ -1383,6 +1504,124 @@ class TestReviewLooksAtGeneratedAsset:
                           if isinstance(m.get("content"), list)
                           and any(b.get("type") == "image_url" for b in m["content"])]
         assert image_bearing == []
+
+
+class TestAlphaTransparencySummary:
+    """
+    _alpha_transparency_summary -- regression this directly fixes:
+    diagnosed live -- a generated sprite with a genuinely, correctly
+    transparent background (confirmed from the file's own alpha channel)
+    was repeatedly CHALLENGEd as having a solid visible background color,
+    because the vision reviewer's own encoder drops alpha and shows
+    whatever meaningless RGB a diffusion model painted into the
+    fully-transparent pixels. This computes ground truth directly from the
+    file instead of relying on a vision model's necessarily-blind guess.
+    """
+
+    def _rgba(self, tmp_path, name, corner_alpha, fill_alpha=None):
+        from PIL import Image
+        img = Image.new("RGBA", (8, 8), (120, 60, 180, fill_alpha if fill_alpha is not None else 255))
+        img.putpixel((0, 0), (120, 60, 180, corner_alpha))
+        img.putpixel((7, 0), (120, 60, 180, corner_alpha))
+        img.putpixel((0, 7), (120, 60, 180, corner_alpha))
+        img.putpixel((7, 7), (120, 60, 180, corner_alpha))
+        path = tmp_path / name
+        img.save(path)
+        return path
+
+    def test_genuinely_transparent_corners_reported_as_such(self, tmp_path):
+        path = self._rgba(tmp_path, "sprite.png", corner_alpha=0)
+        summary = tester._alpha_transparency_summary(path)
+        assert summary is not None
+        assert "ARE genuinely fully transparent" in summary
+        assert "do NOT challenge" in summary.lower() or "do not challenge" in summary.lower()
+
+    def test_opaque_background_reported_as_genuine_failure(self, tmp_path):
+        path = self._rgba(tmp_path, "sprite.png", corner_alpha=255)
+        summary = tester._alpha_transparency_summary(path)
+        assert summary is not None
+        assert "NOT fully transparent" in summary
+        assert "genuine transparency failure" in summary
+
+    def test_fully_invisible_image_reported_distinctly(self, tmp_path):
+        path = self._rgba(tmp_path, "sprite.png", corner_alpha=0, fill_alpha=0)
+        summary = tester._alpha_transparency_summary(path)
+        assert summary is not None
+        assert "entire image is invisible" in summary
+
+    def test_no_alpha_channel_reported_as_opaque(self, tmp_path):
+        from PIL import Image
+        path = tmp_path / "sprite.png"
+        Image.new("RGB", (8, 8), (120, 60, 180)).save(path)
+        summary = tester._alpha_transparency_summary(path)
+        assert summary is not None
+        assert "NO alpha channel at all" in summary
+
+    def test_unreadable_file_returns_none_without_raising(self, tmp_path):
+        path = tmp_path / "sprite.png"
+        path.write_bytes(b"not a real png")
+        assert tester._alpha_transparency_summary(path) is None
+
+
+class TestReviewAppendsAlphaCheckOnlyWhenTransparencyIsRequired:
+    """review() wiring for _alpha_transparency_summary: only injected when
+    the step's own brief actually requires a transparent background --
+    otherwise it's irrelevant noise risking a false "genuine failure"
+    read on an asset that was never supposed to be transparent."""
+
+    def _no_script_evidence(self, monkeypatch):
+        monkeypatch.setattr(tester, "_discover_test_command", lambda root, changed_files=None: None)
+        monkeypatch.setattr(tester, "_single_changed_script", lambda changed_files: None)
+
+    def _rgba_asset(self, tmp_path, corner_alpha=0):
+        from PIL import Image
+        img = Image.new("RGBA", (8, 8), (120, 60, 180, 255))
+        for xy in ((0, 0), (7, 0), (0, 7), (7, 7)):
+            img.putpixel(xy, (120, 60, 180, corner_alpha))
+        asset = tmp_path / "assets" / "sprite.png"
+        asset.parent.mkdir()
+        img.save(asset)
+        return asset
+
+    def test_alpha_check_injected_when_brief_requires_transparency(self, tmp_path, monkeypatch):
+        before = tester.snapshot(tmp_path)
+        asset = self._rgba_asset(tmp_path, corner_alpha=0)
+        self._no_script_evidence(monkeypatch)
+        seen = {}
+
+        async def fake_stream_llm(payload, printer=None):
+            seen["messages"] = payload["messages"]
+            return "PASS: looks right.", None, None
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        asyncio.run(tester.review(
+            "make a pong game", "assets/sprite.png", tmp_path, before, model="m",
+            step_desc="[GENERATE-IMAGE: sprite, transparent background]", is_final_step=False,
+            generated_asset_path=asset,
+        ))
+        texts = [m["content"] for m in seen["messages"] if isinstance(m.get("content"), str)]
+        assert any("ALPHA CHANNEL CHECK" in t for t in texts)
+
+    def test_alpha_check_not_injected_when_brief_does_not_mention_transparency(self, tmp_path, monkeypatch):
+        before = tester.snapshot(tmp_path)
+        asset = self._rgba_asset(tmp_path, corner_alpha=0)
+        self._no_script_evidence(monkeypatch)
+        seen = {}
+
+        async def fake_stream_llm(payload, printer=None):
+            seen["messages"] = payload["messages"]
+            return "PASS: looks right.", None, None
+
+        monkeypatch.setattr(tester.coding_agent, "_stream_llm", fake_stream_llm)
+
+        asyncio.run(tester.review(
+            "make a pong game", "assets/sprite.png", tmp_path, before, model="m",
+            step_desc="[GENERATE-IMAGE: a gold coin sprite]", is_final_step=False,
+            generated_asset_path=asset,
+        ))
+        texts = [m["content"] for m in seen["messages"] if isinstance(m.get("content"), str)]
+        assert not any("ALPHA CHANNEL CHECK" in t for t in texts)
 
 
 class TestReviewMultiFrameScreenshots:

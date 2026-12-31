@@ -18,9 +18,11 @@ async def implement(
     task: str, codebase_ctx: str, root: Path, language: str, conversation: list[dict],
     *, model: str, max_tokens: int, max_rounds: int, context_budget: int,
     confirm_edit=None, images: list[dict] | None = None,
+    protected_files: frozenset[str] | None = None,
 ) -> str:
     return await coding_agent.run(
         task, codebase_ctx, root, language, conversation,
         model=model, max_tokens=max_tokens, max_rounds=max_rounds,
         context_budget=context_budget, confirm_edit=confirm_edit, images=images,
+        protected_files=protected_files,
     )

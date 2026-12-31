@@ -959,6 +959,42 @@ class TestReviewHeadless:
         # garbled output anywhere.
         assert not any(first_attempt_text in str(c) for c in seen_message_sets[1])
 
+    def test_second_nudge_retry_can_still_resolve_to_approve(self, monkeypatch):
+        """Regression this directly fixes: diagnosed live -- a single
+        nudge retry wasn't always enough to break this model's repeated
+        self-doubt loops ("Wait, I should check...") even on an already-
+        correct result, costing a whole squad cycle every time it
+        defaulted to NOT approved. review_headless now gives the stalled
+        model up to _HEADLESS_NUDGE_RETRIES nudges before giving up."""
+        calls = [
+            "Thinking Process:\nstill reasoning, no decision yet...",
+            "Wait, I should check this again...\nWait, one more check...",
+            "Approve: Yes\nRequest changes: N/A\nAdditional comments: N/A",
+        ]
+        seen_temperatures = []
+
+        async def fake_stream_llm(payload, printer=None):
+            seen_temperatures.append(payload["temperature"])
+            return calls.pop(0), None, None
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        result = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m"))
+
+        assert result.approved is True
+        assert seen_temperatures == [0.2, 0.0, 0.0]
+
+    def test_gives_up_as_not_approved_after_exhausting_all_nudge_retries(self, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "Wait, I should check this again... still no decision.", None, None
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        result = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m"))
+
+        assert result.approved is False
+        assert "inconclusive/truncated" in result.feedback
+
     def test_done_spec_is_included_in_the_prompt_when_given(self, monkeypatch):
         seen = {}
 
@@ -1050,6 +1086,127 @@ class TestReviewHeadless:
         calls = [
             ("Thinking Process:\nstill reasoning with no conclusion in sight...", None, None),
             ("Thinking Process:\nstill reasoning, forced follow-up ignored...", None, None),
+            ("Thinking Process:\nstill reasoning, second nudge also ignored...", None, None),
+        ]
+
+        async def fake_stream_llm(payload, printer=None):
+            return calls.pop(0)
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        result = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m"))
+        assert result.approved is False
+        assert "inconclusive" in result.feedback.lower()
+
+
+class TestReviewHeadlessDecisionModelWiring:
+    """
+    Mirrors cli.tester's own TestDecisionModelWiring (tests/test_tester.py)
+    for Rescue-User's headless persona: the same optional, fast secondary
+    classifier (cli.decision, e.g. Intern-Decision-4B) is consulted at the
+    same two points -- a rejection with no "FOUNDATIONAL VIOLATION" marker,
+    and a verdict that's still unparseable after the forced follow-up.
+    decision_model/decision_base_url default to None, and cli.decision.
+    classify must never be called in that case.
+    """
+
+    def test_not_configured_never_calls_classify(self, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return ("Approve: No\nRequest changes: the button is the wrong color.\n"
+                     "Additional comments: N/A"), None, None
+
+        async def fail_if_called(*a, **kw):
+            raise AssertionError("decision.classify should not be called when not configured")
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(user_gate.decision, "classify", fail_if_called)
+
+        result = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m"))
+        assert result.approved is False
+        assert result.foundational_violation is False
+
+    def test_corroborates_foundational_violation_when_marker_absent(self, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return ("Approve: No\nRequest changes: built a completely different thing "
+                     "than requested.\nAdditional comments: N/A"), None, None
+
+        async def fake_classify(evidence, candidates, *, model, base_url, max_tokens=16):
+            assert candidates == ["ORDINARY ISSUE", "FOUNDATIONAL VIOLATION"]
+            assert model == "decider" and base_url == "http://d"
+            # Regression: without this grounding, a classifier sees only two bare
+            # labels next to a real problem and has every reason to pick whichever
+            # sounds more serious -- live-diagnosed to misfire on ordinary bugs.
+            assert user_gate.decision.FOUNDATIONAL_VIOLATION_CRITERIA in evidence
+            return "FOUNDATIONAL VIOLATION"
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(user_gate.decision, "classify", fake_classify)
+
+        result = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m",
+            decision_model="decider", decision_base_url="http://d"))
+        assert result.approved is False
+        assert result.foundational_violation is True
+
+    def test_does_not_flip_an_ordinary_rejection_when_decision_model_disagrees(self, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return ("Approve: No\nRequest changes: the button is the wrong color.\n"
+                     "Additional comments: N/A"), None, None
+
+        async def fake_classify(evidence, candidates, *, model, base_url, max_tokens=16):
+            return "ORDINARY ISSUE"
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(user_gate.decision, "classify", fake_classify)
+
+        result = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m",
+            decision_model="decider", decision_base_url="http://d"))
+        assert result.foundational_violation is False
+
+    def test_never_consulted_on_approval(self, monkeypatch):
+        async def fake_stream_llm(payload, printer=None):
+            return "Approve: Yes\nRequest changes: N/A\nAdditional comments: N/A", None, None
+
+        async def fail_if_called(*a, **kw):
+            raise AssertionError("decision.classify should not be called on an approval")
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(user_gate.decision, "classify", fail_if_called)
+
+        result = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m",
+            decision_model="decider", decision_base_url="http://d"))
+        assert result.approved is True
+
+    def test_rescues_an_unparseable_verdict(self, monkeypatch):
+        calls = [
+            ("Thinking Process:\nstill reasoning with no conclusion in sight...", None, None),
+            ("Thinking Process:\nstill reasoning, forced follow-up ignored...", None, None),
+            ("Thinking Process:\nstill reasoning, second nudge also ignored...", None, None),
+        ]
+
+        async def fake_stream_llm(payload, printer=None):
+            return calls.pop(0)
+
+        async def fake_classify(evidence, candidates, *, model, base_url, max_tokens=16):
+            assert candidates == ["APPROVE", "REJECT"]
+            return "APPROVE"
+
+        monkeypatch.setattr(user_gate.coding_agent, "_stream_llm", fake_stream_llm)
+        monkeypatch.setattr(user_gate.decision, "classify", fake_classify)
+
+        result = asyncio.run(user_gate.review_headless(
+            "add a button", "added it", Verdict("PASS", "ok", [], None), model="m",
+            decision_model="decider", decision_base_url="http://d"))
+        assert result.approved is True
+
+    def test_unparseable_verdict_without_decision_model_keeps_old_default(self, monkeypatch):
+        calls = [
+            ("Thinking Process:\nstill reasoning with no conclusion in sight...", None, None),
+            ("Thinking Process:\nstill reasoning, forced follow-up ignored...", None, None),
+            ("Thinking Process:\nstill reasoning, second nudge also ignored...", None, None),
         ]
 
         async def fake_stream_llm(payload, printer=None):

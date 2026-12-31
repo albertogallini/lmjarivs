@@ -65,7 +65,7 @@ def _run(monkeypatch, *, scout_results=None, spec_results=None, architect_result
         return (architect_results or ["plan"] * 10).pop(0)
 
     async def fake_implement(task, codebase_ctx, root, language, conversation, *, model, max_tokens,
-                              max_rounds, context_budget, confirm_edit=None, images=None):
+                              max_rounds, context_budget, confirm_edit=None, images=None, protected_files=None):
         coder_calls.append(task)
         # Real coder.implement()/cli.agent.run() appends real tool-call
         # history into `conversation` as a side effect -- simulate that so
@@ -906,7 +906,7 @@ class TestCoderContextBudget:
         context_budgets_seen = []
 
         async def fake_implement(task, codebase_ctx, root, language, conversation, *, model,
-                                  max_tokens, max_rounds, context_budget, confirm_edit=None, images=None):
+                                  max_tokens, max_rounds, context_budget, confirm_edit=None, images=None, protected_files=None):
             context_budgets_seen.append(context_budget)
             return "done"
 
@@ -1008,6 +1008,121 @@ class TestRoleModelResolution:
         ))
         assert ("scout.gather", "gatherer-model") in calls
         assert ("tester.review", "tester-model") in calls
+
+
+class TestDecisionRole:
+    """
+    cli.squad._decision_role -- the optional, fast secondary classifier
+    role (cli.decision, e.g. Intern-Decision-4B, per the user's own
+    suggestion) consulted by cli.tester.review/cli.user_gate.
+    review_headless. Unlike every other role, there is deliberately no
+    default-model fallback: it must be explicitly configured with BOTH a
+    "model" and a "base_url", or it's treated as entirely absent.
+    """
+
+    def test_absent_when_role_models_has_no_decision_entry(self):
+        assert squad._decision_role(_config()) is None
+
+    def test_absent_when_model_given_without_base_url(self):
+        config = _config(role_models={"decision": {"model": "intern-decision-4b"}})
+        assert squad._decision_role(config) is None
+
+    def test_absent_when_base_url_given_without_model(self):
+        config = _config(role_models={"decision": {"base_url": "http://127.0.0.1:8099"}})
+        assert squad._decision_role(config) is None
+
+    def test_resolves_to_model_and_base_url_when_both_given(self):
+        config = _config(role_models={
+            "decision": {"model": "intern-decision-4b", "base_url": "http://127.0.0.1:8099"}})
+        assert squad._decision_role(config) == ("intern-decision-4b", "http://127.0.0.1:8099")
+
+    def test_decision_is_a_recognized_role_name(self):
+        assert "decision" in squad.ROLE_NAMES
+
+    def test_never_goes_through_ensure_role_swap_machinery(self, monkeypatch):
+        """Unlike every other configured role, "decision" must never
+        trigger the shared one-model-resident-at-a-time swap dance -- its
+        whole point is to run resident ALONGSIDE the squad's primary
+        model. _ensure_role must never even be called for it."""
+        config = _config(role_models={
+            "decision": {"model": "intern-decision-4b", "base_url": "http://127.0.0.1:8099"}})
+
+        async def fail_if_called(cfg, role):
+            if role == "decision":
+                raise AssertionError("_ensure_role must never be called for the decision role")
+            return "m"
+
+        monkeypatch.setattr(squad, "_ensure_role", fail_if_called)
+        # Calling the resolver alone (what every real call site does) must
+        # not reach _ensure_role at all.
+        assert squad._decision_role(config) == ("intern-decision-4b", "http://127.0.0.1:8099")
+
+    def test_threaded_into_tester_review_and_review_headless(self, monkeypatch):
+        """End-to-end: a configured "decision" role's (model, base_url)
+        must actually reach both cli.tester.review and cli.user_gate.
+        review_headless's own decision_model/decision_base_url params,
+        not just resolve correctly in isolation."""
+        captured = {}
+
+        async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model,
+                               max_tokens, done_spec=None, step_desc=None, is_final_step=True,
+                               images=None, generated_asset_path=None,
+                               decision_model=None, decision_base_url=None, **kw):
+            captured["tester"] = (decision_model, decision_base_url)
+            return _verdict()
+
+        async def fake_review_headless(task, answer, verdict, *, model, max_tokens, done_spec=None,
+                                        root=None, images=None, decision_model=None,
+                                        decision_base_url=None, **kw):
+            captured["user"] = (decision_model, decision_base_url)
+            return user_gate_mod.UserRuling(approved=True)
+
+        monkeypatch.setattr(squad.coding_agent, "ensure_role_model", lambda *a, **k: _async(None))
+        monkeypatch.setattr(squad.scout, "gather", lambda *a, **k: _async("findings"))
+        monkeypatch.setattr(squad.spec, "define", lambda *a, **k: _async("Definition of Done"))
+        monkeypatch.setattr(squad.architect, "design", lambda *a, **k: _async("plan"))
+        monkeypatch.setattr(squad.coder, "implement", lambda *a, **k: _async("done"))
+        monkeypatch.setattr(squad.tester, "review", fake_review)
+        monkeypatch.setattr(squad.tester, "snapshot", lambda root: {})
+        monkeypatch.setattr(squad.user_gate, "review_headless", fake_review_headless)
+
+        config = _config(role_models={
+            "decision": {"model": "intern-decision-4b", "base_url": "http://127.0.0.1:8099"}})
+        asyncio.run(squad.run_task(
+            "fix a.py", "ctx", Path("/tmp"), "Python", [], None, config, interactive=False,
+        ))
+        assert captured["tester"] == ("intern-decision-4b", "http://127.0.0.1:8099")
+        assert captured["user"] == ("intern-decision-4b", "http://127.0.0.1:8099")
+
+    def test_none_passed_through_when_not_configured(self, monkeypatch):
+        captured = {}
+
+        async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model,
+                               max_tokens, done_spec=None, step_desc=None, is_final_step=True,
+                               images=None, generated_asset_path=None,
+                               decision_model=None, decision_base_url=None, **kw):
+            captured["tester"] = (decision_model, decision_base_url)
+            return _verdict()
+
+        async def fake_review_headless(task, answer, verdict, *, model, max_tokens, done_spec=None,
+                                        root=None, images=None, decision_model=None,
+                                        decision_base_url=None, **kw):
+            captured["user"] = (decision_model, decision_base_url)
+            return user_gate_mod.UserRuling(approved=True)
+
+        monkeypatch.setattr(squad.scout, "gather", lambda *a, **k: _async("findings"))
+        monkeypatch.setattr(squad.spec, "define", lambda *a, **k: _async("Definition of Done"))
+        monkeypatch.setattr(squad.architect, "design", lambda *a, **k: _async("plan"))
+        monkeypatch.setattr(squad.coder, "implement", lambda *a, **k: _async("done"))
+        monkeypatch.setattr(squad.tester, "review", fake_review)
+        monkeypatch.setattr(squad.tester, "snapshot", lambda root: {})
+        monkeypatch.setattr(squad.user_gate, "review_headless", fake_review_headless)
+
+        asyncio.run(squad.run_task(
+            "fix a.py", "ctx", Path("/tmp"), "Python", [], None, _config(), interactive=False,
+        ))
+        assert captured["tester"] == (None, None)
+        assert captured["user"] == (None, None)
 
 
 class TestRoleBaseUrlOverride:
@@ -1185,7 +1300,7 @@ class TestMixedModelSwap:
         seen_models = []
 
         async def fake_implement(task, codebase_ctx, root, language, conversation, *, model,
-                                   max_tokens, max_rounds, context_budget, confirm_edit=None, images=None):
+                                   max_tokens, max_rounds, context_budget, confirm_edit=None, images=None, protected_files=None):
             seen_models.append(model)
             return "done"
 
@@ -1256,7 +1371,7 @@ class TestMixedModelSwap:
         conversation_lengths_at_call = []
 
         async def fake_implement(task, codebase_ctx, root, language, conversation, *, model,
-                                   max_tokens, max_rounds, context_budget, confirm_edit=None, images=None):
+                                   max_tokens, max_rounds, context_budget, confirm_edit=None, images=None, protected_files=None):
             conversation_lengths_at_call.append(len(conversation))
             conversation.append({"role": "assistant", "content": "attempt"})
             return (["step1 done", "step2 done"]).pop(0) if len(conversation_lengths_at_call) == 1 \
@@ -1561,7 +1676,7 @@ class TestAssetGenerationStepRouting:
             return "assets/pixel-art-knight-sprite.png"
 
         async def fake_implement(task, codebase_ctx, root, language, conversation, *, model, max_tokens,
-                                  max_rounds, context_budget, confirm_edit=None, images=None):
+                                  max_rounds, context_budget, confirm_edit=None, images=None, protected_files=None):
             coder_calls.append(task)
             conversation.append({"role": "assistant", "content": "done"})
             return "done"
@@ -1669,7 +1784,7 @@ class TestAssetGenerationStepRouting:
             return "assets/pixel-art-knight-sprite.png"
 
         async def fake_implement(task, codebase_ctx, root, language, conversation, *, model, max_tokens,
-                                  max_rounds, context_budget, confirm_edit=None, images=None):
+                                  max_rounds, context_budget, confirm_edit=None, images=None, protected_files=None):
             conversation.append({"role": "assistant", "content": "done"})
             return "done"
 
@@ -1717,7 +1832,7 @@ class TestAssetGenerationStepRouting:
             return "assets/knight-sprite.png"
 
         async def fake_implement(task, codebase_ctx, root, language, conversation, *, model, max_tokens,
-                                  max_rounds, context_budget, confirm_edit=None, images=None):
+                                  max_rounds, context_budget, confirm_edit=None, images=None, protected_files=None):
             coder_task_texts.append(task)
             conversation.append({"role": "assistant", "content": "done"})
             return "done"
@@ -1916,3 +2031,53 @@ class TestVerdictFeedbackRendersAsMarkdown:
 
         markdown_calls = [c[0] for c in printed if hasattr(c[0], "markup")]
         assert any(c.markup == "needs **more** polish" for c in markdown_calls)
+
+
+class TestFinalAnswerCorrectsFalseNoChangesClaim:
+    """
+    Regression: diagnosed live on a synthetic bug-fix challenge -- the real
+    fix landed in an earlier cycle and was verified + approved, but the
+    LAST cycle's own coder.implement() call made no new edit (correctly --
+    nothing was left to fix) and its own local "no files were actually
+    modified" banner (cli.agent.run()'s _finalize, which only tracks that
+    one call's own edit attempts) got returned as the task's final answer
+    verbatim -- flatly contradicting verdict.changed_files, which proves
+    real files WERE changed earlier in the task. See cli.squad.
+    _final_answer_for_approval.
+    """
+
+    def test_false_no_files_banner_is_replaced_when_changed_files_proves_otherwise(self, monkeypatch):
+        answer, calls = _run(
+            monkeypatch,
+            coder_results=["⚠️ **No files were actually modified.** The model described a plan "
+                           "below but never called a real edit tool — nothing was changed on disk."],
+            tester_results=[_verdict("PASS", "ok", changed_files=["cart.py"])],
+            user_results=[user_gate_mod.UserRuling(approved=True)],
+        )
+        assert "✅ Task completed" in answer
+        assert "cart.py" in answer
+        assert answer.startswith("⚠️") is False
+
+    def test_genuinely_unchanged_banner_is_left_alone_when_nothing_ever_changed(self, monkeypatch):
+        # changed_files empty -- the banner is actually TRUE this time, so
+        # it must be passed through untouched rather than papered over.
+        # _verdict()'s own `changed_files or ["a.py"]` default would mask
+        # an empty list, so build the Verdict directly here.
+        empty_verdict = tester_mod.Verdict(verdict="PASS", detail="ok", changed_files=[], test_output=None)
+        answer, calls = _run(
+            monkeypatch,
+            coder_results=["⚠️ **No files were actually modified.** The model described a plan "
+                           "below but never called a real edit tool — nothing was changed on disk."],
+            tester_results=[empty_verdict],
+            user_results=[user_gate_mod.UserRuling(approved=True)],
+        )
+        assert answer.startswith("⚠️ **No files were actually modified.**")
+
+    def test_a_normal_true_answer_is_unaffected(self, monkeypatch):
+        answer, calls = _run(
+            monkeypatch,
+            coder_results=["cart.py now applies nested discounts correctly."],
+            tester_results=[_verdict("PASS", "ok", changed_files=["cart.py"])],
+            user_results=[user_gate_mod.UserRuling(approved=True)],
+        )
+        assert answer == "cart.py now applies nested discounts correctly."
