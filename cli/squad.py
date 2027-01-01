@@ -590,6 +590,18 @@ def _delete_files_for_restart(root: Path, changed_files: list[str]) -> list[str]
     Best-effort and silent on any individual file -- a path that's already
     gone, or can't be removed, is simply skipped, not an error; returns
     only the paths actually deleted, for the next task text to name.
+
+    Both call sites in run_task additionally guard this with `cycle <
+    max_cycles` before calling it at all -- diagnosed live on a harder
+    3-file synthetic challenge: a foundational-violation ruling on the
+    LAST allowed cycle deleted the one file holding an already-correct
+    fix, then the loop immediately ran out of budget with nothing left
+    to rebuild it, turning a solved task into a destroyed one. On the
+    last cycle there is no next coder turn to actually use the fresh
+    start this buys -- so the guard just leaves the (possibly still
+    wrong, but at least present) file in place and falls through to the
+    ordinary feedback path instead, exactly as if this had been an
+    ordinary CHALLENGE/rejection rather than a foundational one.
     """
     deleted = []
     for f in changed_files:
@@ -675,7 +687,7 @@ _FALSE_NO_CHANGES_PREFIXES = (
 )
 
 
-def _final_answer_for_approval(answer: str, verdict: "tester.Verdict") -> str:
+def _correct_false_no_changes_banner(answer: str, changed_files: list[str]) -> str:
     """
     Regression: diagnosed live on a synthetic bug-fix challenge -- the
     actual fix landed correctly in an EARLIER cycle, Hulkbuster-Tester
@@ -685,25 +697,72 @@ def _final_answer_for_approval(answer: str, verdict: "tester.Verdict") -> str:
     cli.agent.run()._finalize banner ("No files were actually modified...")
     only tracks THAT call's own edit attempts, with no visibility into
     earlier cycles -- so the task's final, approved answer opened with a
-    flatly false "nothing was changed" claim, even though verdict.
-    changed_files (diffed against before_snapshot, taken once before the
-    very first cycle -- see run_task's own before_snapshot) proves real
-    files WERE changed over the course of this task. Same principle the
-    rest of this module already applies (trust the deterministic snapshot
-    diff over any single turn's own claimed text, e.g. the step_desc-and-
-    not-changed_files gate in tester.review): once approved, if the raw
-    answer opens with one of these known false-negative banners while
-    changed_files says otherwise, replace it with an accurate one instead
-    of forwarding a self-contradicting result to the caller.
+    flatly false "nothing was changed" claim, even though changed_files
+    (diffed against before_snapshot, taken once before the very first
+    cycle -- see run_task's own before_snapshot) proves real files WERE
+    changed over the course of this task. Same principle the rest of this
+    module already applies (trust the deterministic snapshot diff over
+    any single turn's own claimed text, e.g. the step_desc-and-not-
+    changed_files gate in tester.review): if the raw answer opens with
+    one of these known false-negative banners while changed_files says
+    otherwise, replace it with an accurate one instead of forwarding a
+    self-contradicting result onward.
+
+    Second, more serious regression, diagnosed live on a harder 3-file
+    challenge: leaving this correction for only the FINAL returned answer
+    wasn't enough. Mid-task, an uncorrected banner is handed straight to
+    Hulkbuster-Tester's evidence and Rescue-User's prompt every cycle --
+    and Rescue-User, reading "no actual code changes were made" at face
+    value, wrote "FOUNDATIONAL VIOLATION" into its own rejection (a
+    reasonable reading of what it was shown: a correct fix is
+    indistinguishable from a wrong-foundation non-fix if the model's own
+    narration insists nothing happened). That one word triggers run_task's
+    delete-and-restart escalation (_delete_files_for_restart) -- which
+    deleted the file holding the already-correct fix, on the LAST of 10
+    cycles, with no budget left to rebuild it, destroying an otherwise-
+    solved task. This is now called right after BleedingEdge-Coder's (or
+    Mark42-Artist's) turn produces `answer`, BEFORE it's shown to
+    Hulkbuster-Tester or Rescue-User at all -- not just at the end.
+    Idempotent: once corrected, the text no longer starts with a known
+    false-negative prefix, so a later call (e.g. at the final return) is
+    a no-op.
+
+    Third regression, diagnosed live on a follow-up LRU-cache challenge:
+    the first fix for the above only PREPENDED a disclaimer ("do NOT
+    treat the banner below as evidence...") while still forwarding the
+    literal false banner sentence afterward. A small local model doesn't
+    reliably weigh a disclaimer against a flat contradiction sitting a
+    few lines below it in the same message -- it kept re-deriving "the
+    text says no files were modified" on its own and calling that a
+    FOUNDATIONAL VIOLATION regardless of the disclaimer, deleting a
+    correct fix twice in one run. The robust fix is to not show the
+    false sentence at all: strip the banner (and its own explanatory
+    clause) out of `answer` entirely and keep only whatever real content
+    followed it, rather than arguing with the model about which half of
+    a self-contradictory message to believe.
     """
-    if verdict.changed_files and answer.lstrip().startswith(_FALSE_NO_CHANGES_PREFIXES):
-        return (
-            f"✅ Task completed -- {', '.join(verdict.changed_files)} changed, verified by "
-            f"{tester.CODENAME} and approved by {user_gate.CODENAME}. (The last cycle's own "
-            f"summary below incorrectly claimed nothing had changed -- it hadn't made a NEW edit "
-            f"that round, but earlier cycles already had.)\n\n---\n\n" + answer
-        )
-    return answer
+    if not changed_files:
+        return answer
+    stripped = answer.lstrip()
+    if not stripped.startswith(_FALSE_NO_CHANGES_PREFIXES):
+        return answer
+    _, sep, remainder = stripped.partition("\n\n---\n\n")
+    correction = (
+        f"✅ {', '.join(changed_files)} were actually changed on disk earlier this task, "
+        f"verified by a real before/after file snapshot."
+    )
+    if sep and remainder.strip():
+        return correction + "\n\n---\n\n" + remainder
+    return correction
+
+
+def _final_answer_for_approval(answer: str, verdict: "tester.Verdict") -> str:
+    """Final-return-time application of _correct_false_no_changes_banner
+    (see its own docstring) -- kept as its own call site, alongside the
+    mid-cycle one in run_task, as defense in depth: idempotent either way,
+    since a banner already corrected mid-cycle no longer matches the
+    prefixes this checks for."""
+    return _correct_false_no_changes_banner(answer, verdict.changed_files)
 
 
 def _more_cycles_suggestion(verdict: "tester.Verdict", steps: list[str], step_index: int) -> tuple[str, int]:
@@ -1053,6 +1112,13 @@ async def run_task(
                 protected_files=protected_files,
             )
             pending_images = None  # only ever attached to the first coder turn of a fresh conversation
+        # See _correct_false_no_changes_banner's own docstring (second
+        # regression): fix a misleading "no files were modified" banner
+        # in `answer` BEFORE Hulkbuster-Tester or Rescue-User ever see it
+        # this cycle -- a cheap extra snapshot diff against before_
+        # snapshot, independent of (and before) tester.review()'s own.
+        answer = _correct_false_no_changes_banner(
+            answer, tester._diff_snapshots(before_snapshot, tester.snapshot(root)))
         coder_attempts_this_plan += 1
         is_final_step = step_index == len(steps) - 1
 
@@ -1179,7 +1245,7 @@ async def run_task(
                     f"{tester.CODENAME} still challenges the implementation after "
                     f"{coder_attempts_this_plan} attempt(s): {verdict.detail}"
                 )
-            elif verdict.foundational_violation:
+            elif verdict.foundational_violation and cycle < max_cycles:
                 deleted = _delete_files_for_restart(root, verdict.changed_files)
                 if deleted:
                     console.print(f"  [dim]🗑 deleted {', '.join(deleted)} -- foundational "
@@ -1225,7 +1291,7 @@ async def run_task(
         print_labeled_markdown(f"[bold yellow]🛡 {user_gate.CODENAME} requests changes:[/]", ruling.feedback)
         known_issues.append(ruling.feedback)
         known_issues = known_issues[-MAX_KNOWN_ISSUES:]
-        if ruling.foundational_violation:
+        if ruling.foundational_violation and cycle < max_cycles:
             deleted = _delete_files_for_restart(root, verdict.changed_files)
             if deleted:
                 console.print(f"  [dim]🗑 deleted {', '.join(deleted)} -- foundational "

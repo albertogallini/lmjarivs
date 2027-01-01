@@ -1593,6 +1593,53 @@ class TestFoundationalViolationRestart:
         assert "WHAT NOT TO DO" in calls["coder"][1]
         assert "wrong structure entirely" in calls["coder"][1]
 
+    def test_tester_foundational_violation_on_the_last_cycle_does_not_delete_files(self, monkeypatch, tmp_path):
+        """
+        Regression, diagnosed live on a harder 3-file synthetic
+        challenge: a foundational-violation ruling that lands on the
+        LAST allowed cycle used to delete the touched files anyway, then
+        immediately ran out of cycle budget with nothing left to rebuild
+        them -- turning a possibly-already-correct file into permanent
+        data loss. On the last cycle this must fall through to the
+        ordinary feedback path (which only ever edits, never deletes)
+        instead of escalating to a delete-and-restart with no next turn
+        to actually use it.
+        """
+        (tmp_path / "a.py").write_text("maybe actually fine")
+        violation = _verdict(
+            "CHALLENGE", "FOUNDATIONAL VIOLATION: built the wrong thing entirely",
+            foundational_violation=True,
+        )
+        answer, calls = _run(
+            monkeypatch, root=tmp_path, config=_config(max_cycles=1),
+            coder_results=["attempt"],
+            tester_results=[violation],
+            cycles_results=[0],
+            interactive=False,  # skip the unrelated "one last look" path (gated on interactive)
+        )
+        assert (tmp_path / "a.py").exists()
+        assert len(calls["coder"]) == 1
+        assert "Not actually completed" in answer
+
+    def test_user_rejection_foundational_violation_on_the_last_cycle_does_not_delete_files(
+            self, monkeypatch, tmp_path):
+        (tmp_path / "a.py").write_text("maybe actually fine")
+        rejection = user_gate_mod.UserRuling(
+            approved=False, feedback="FOUNDATIONAL VIOLATION: wrong structure entirely",
+            foundational_violation=True,
+        )
+        answer, calls = _run(
+            monkeypatch, root=tmp_path, config=_config(max_cycles=1),
+            coder_results=["attempt"],
+            tester_results=[_verdict("PASS", "ok")],
+            user_results=[rejection],
+            cycles_results=[0],
+            interactive=False,
+        )
+        assert (tmp_path / "a.py").exists()
+        assert len(calls["coder"]) == 1
+        assert "Not actually completed" in answer
+
     def test_ordinary_challenge_is_unaffected(self, monkeypatch, tmp_path):
         """A normal (non-foundational) CHALLENGE must still get the ordinary
         isolated-fix retry, not a restart -- no file gets deleted."""
@@ -2043,7 +2090,12 @@ class TestFinalAnswerCorrectsFalseNoChangesClaim:
     one call's own edit attempts) got returned as the task's final answer
     verbatim -- flatly contradicting verdict.changed_files, which proves
     real files WERE changed earlier in the task. See cli.squad.
-    _final_answer_for_approval.
+    _correct_false_no_changes_banner/_final_answer_for_approval. Here
+    tester.snapshot is mocked to always return {} (see _run's own
+    docstring), so run_task's own mid-cycle real-snapshot correction
+    never finds anything to fix -- only the final-return-time correction
+    (keyed off the Tester mock's own changed_files) fires, exercising
+    that call site specifically.
     """
 
     def test_false_no_files_banner_is_replaced_when_changed_files_proves_otherwise(self, monkeypatch):
@@ -2054,7 +2106,7 @@ class TestFinalAnswerCorrectsFalseNoChangesClaim:
             tester_results=[_verdict("PASS", "ok", changed_files=["cart.py"])],
             user_results=[user_gate_mod.UserRuling(approved=True)],
         )
-        assert "✅ Task completed" in answer
+        assert "were actually changed on disk" in answer
         assert "cart.py" in answer
         assert answer.startswith("⚠️") is False
 
@@ -2081,3 +2133,68 @@ class TestFinalAnswerCorrectsFalseNoChangesClaim:
             user_results=[user_gate_mod.UserRuling(approved=True)],
         )
         assert answer == "cart.py now applies nested discounts correctly."
+
+    def test_mid_cycle_banner_is_corrected_before_tester_sees_it(self, monkeypatch, tmp_path):
+        """
+        Second, more serious regression (see _correct_false_no_changes_
+        banner's own docstring): diagnosed live on a harder 3-file
+        challenge -- left uncorrected until the final return, a
+        misleading banner reached Hulkbuster-Tester AND Rescue-User
+        mid-task, where it was read as a FOUNDATIONAL VIOLATION and
+        triggered run_task's delete-and-restart escalation, destroying a
+        file that actually held a correct fix. Unlike every other test in
+        this class, this one deliberately does NOT use _run's blanket
+        `tester.snapshot -> {}` mock -- it needs the REAL snapshot/diff
+        against an actual file on disk to prove the correction fires
+        BEFORE tester.review ever sees the banner, not just at the end.
+        """
+        ledger = tmp_path / "ledger.py"
+        ledger.write_text("buggy content")
+        tester_review_calls = []
+
+        async def fake_gather(task, feedback, *, model, max_tokens, root=None):
+            return "no research needed"
+
+        async def fake_define(task, findings, codebase_ctx, root, *, model, max_tokens, images=None):
+            return "Definition of Done"
+
+        async def fake_design(task, findings, done_spec, codebase_ctx, root, *, feedback=None,
+                               model, max_tokens, images=None):
+            return "plan"
+
+        async def fake_implement(task, codebase_ctx, root, language, conversation, *, model, max_tokens,
+                                  max_rounds, context_budget, confirm_edit=None, images=None,
+                                  protected_files=None):
+            # Simulates a real edit having actually landed (the earlier-
+            # cycle fix in the live regression) while the model's own
+            # narration falsely claims nothing happened.
+            ledger.write_text("fixed content")
+            return ("⚠️ **No files were actually modified.** The model described a plan below "
+                    "but never called a real edit tool — nothing was changed on disk.")
+
+        async def fake_review(task, answer, root, before_snapshot, conversation=None, *, model,
+                               max_tokens, done_spec=None, step_desc=None, is_final_step=True,
+                               images=None, generated_asset_path=None, **kw):
+            tester_review_calls.append(answer)
+            return _verdict("PASS", "ok", changed_files=["ledger.py"])
+
+        async def fake_review_headless(task, answer, verdict, *, model, max_tokens, done_spec=None,
+                                        root=None, images=None, **kw):
+            return user_gate_mod.UserRuling(approved=True)
+
+        monkeypatch.setattr(squad.scout, "gather", fake_gather)
+        monkeypatch.setattr(squad.spec, "define", fake_define)
+        monkeypatch.setattr(squad.architect, "design", fake_design)
+        monkeypatch.setattr(squad.coder, "implement", fake_implement)
+        monkeypatch.setattr(squad.tester, "review", fake_review)
+        monkeypatch.setattr(squad.user_gate, "review_headless", fake_review_headless)
+
+        answer = asyncio.run(squad.run_task(
+            "fix the withdraw bug", "codebase ctx", tmp_path, "Python", [], None, _config(),
+            interactive=False,
+        ))
+
+        assert tester_review_calls, "tester.review was never called"
+        assert "were actually changed on disk" in tester_review_calls[0]
+        assert not tester_review_calls[0].lstrip().startswith("⚠️")
+        assert "were actually changed on disk" in answer
